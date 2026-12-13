@@ -1,8 +1,10 @@
 from __future__ import annotations
+import math
+import numbers
 import warnings
 from typing import TYPE_CHECKING
 from datetime import datetime
-from .core.scrapers.models import Property, ListingType, Advertisers
+from .core.scrapers.models import Property, ListingType, ReturnType, SearchPropertyType, Advertisers
 from .exceptions import InvalidListingType, InvalidDate
 
 if TYPE_CHECKING:
@@ -107,8 +109,54 @@ ordered_properties = [
     "next_open_house_end",
     "open_houses",
     "primary_photo",
-    "alt_photos"
+    "alt_photos",
+    "mls_name",
+    "contract_date",
+    "parcel_number",
+    "tax_year",
+    "subdivision",
+    "property_subtype",
+    "architectural_style",
+    "construction_materials",
+    "roof",
+    "foundation",
+    "heating",
+    "cooling",
+    "water_source",
+    "sewer",
+    "view",
+    "building_area_source",
+    "lot_size_source",
+    "land_lease",
+    "elementary_school",
+    "middle_school",
+    "high_school",
+    "street_view_url",
+    "is_foreclosure",
+    "is_short_sale",
 ]
+
+
+_PARSED_DETAILS_COLUMNS: tuple[str, ...] = (
+    "tax_year",
+    "subdivision",
+    "property_subtype",
+    "architectural_style",
+    "construction_materials",
+    "roof",
+    "foundation",
+    "heating",
+    "cooling",
+    "water_source",
+    "sewer",
+    "view",
+    "building_area_source",
+    "lot_size_source",
+    "land_lease",
+    "elementary_school",
+    "middle_school",
+    "high_school",
+)
 
 
 def process_result(result: Property) -> pd.DataFrame:
@@ -213,12 +261,19 @@ def process_result_row(result: Property) -> dict:
     prop_data["price_per_sqft"] = prop_data["prc_sqft"]
     prop_data["nearby_schools"] = filter(None, prop_data["nearby_schools"]) if prop_data["nearby_schools"] else None
     prop_data["nearby_schools"] = ", ".join(set(prop_data["nearby_schools"])) if prop_data["nearby_schools"] else None
-    
+
     # Convert datetime objects to strings for CSV (preserve full datetime including time)
-    for date_field in ["list_date", "pending_date", "last_sold_date", "last_status_change_date", "last_price_change_date"]:
+    for date_field in [
+        "list_date",
+        "pending_date",
+        "last_sold_date",
+        "last_status_change_date",
+        "last_price_change_date",
+        "contract_date",
+    ]:
         if prop_data.get(date_field):
             prop_data[date_field] = prop_data[date_field].strftime("%Y-%m-%d %H:%M:%S") if hasattr(prop_data[date_field], 'strftime') else prop_data[date_field]
-    
+
     # Open houses: the next one as two columns, and all of them as one readable string
     open_houses = sorted(
         (o for o in (getattr(result, "open_houses", None) or []) if getattr(o, "start_date", None)),
@@ -261,6 +316,16 @@ def process_result_row(result: Property) -> dict:
         prop_data["stories"] = description.stories
         prop_data["text"] = description.text
 
+    parsed_details = result.parsed_details
+    if parsed_details is not None:
+        for col in _PARSED_DETAILS_COLUMNS:
+            prop_data[col] = getattr(parsed_details, col)
+
+    flags = result.flags
+    if flags is not None:
+        prop_data["is_foreclosure"] = flags.is_foreclosure
+        prop_data["is_short_sale"] = flags.is_short_sale
+
     return {column: prop_data.get(column) for column in ordered_properties}
 
 
@@ -270,11 +335,28 @@ def validate_input(listing_type: str | list[str] | None) -> None:
 
     if isinstance(listing_type, list):
         for lt in listing_type:
-            if lt.upper() not in ListingType.__members__:
+            if not isinstance(lt, str) or lt.upper() not in ListingType.__members__:
                 raise InvalidListingType(f"Provided listing type, '{lt}', does not exist.")
     else:
-        if listing_type.upper() not in ListingType.__members__:
+        if not isinstance(listing_type, str) or listing_type.upper() not in ListingType.__members__:
             raise InvalidListingType(f"Provided listing type, '{listing_type}', does not exist.")
+
+
+def validate_property_types(property_type: list[str] | None) -> list[SearchPropertyType] | None:
+    """Validate and convert property_type strings to SearchPropertyType enum values."""
+    if property_type is None:
+        return None
+    if not isinstance(property_type, (list, tuple)):
+        raise ValueError(f"property_type must be a list of strings, got {type(property_type).__name__}.")
+    if not property_type:
+        return None
+    converted: list[SearchPropertyType] = []
+    for prop in property_type:
+        if not isinstance(prop, str) or prop.upper() not in SearchPropertyType.__members__:
+            valid = ", ".join(pt.value for pt in SearchPropertyType)
+            raise ValueError(f"Invalid property_type: {prop!r}. Valid options: {valid}")
+        converted.append(SearchPropertyType[prop.upper()])
+    return converted
 
 
 def validate_dates(date_from: str | None, date_to: str | None) -> None:
@@ -389,6 +471,67 @@ def validate_last_update_filters(updated_since: str | None, updated_in_past_hour
             )
 
 
+def validate_boundary(boundary: dict | None) -> dict | None:
+    """Validate and normalize a GeoJSON Polygon, MultiPolygon, or Feature boundary."""
+    if boundary is None:
+        return None
+    if not isinstance(boundary, dict):
+        raise ValueError("boundary must be a GeoJSON Polygon, MultiPolygon, or Feature dict.")
+
+    geometry = boundary.get("geometry") if boundary.get("type") == "Feature" else boundary
+    if not isinstance(geometry, dict):
+        raise ValueError("GeoJSON Feature boundary must contain a geometry dict.")
+
+    geom_type = geometry.get("type")
+    if geom_type not in ("Polygon", "MultiPolygon"):
+        raise ValueError(f"Unsupported boundary geometry type: {geom_type!r}. Expected 'Polygon' or 'MultiPolygon'.")
+
+    coordinates = geometry.get("coordinates")
+    if not isinstance(coordinates, list) or len(coordinates) == 0:
+        raise ValueError("boundary geometry must include a non-empty 'coordinates' list.")
+
+    return geometry
+
+
+def validate_location_scoping(
+    location: str | None,
+    boundary: dict | None,
+    source_listing_id: str | None,
+) -> None:
+    """Validate location vs boundary/source_listing_id scoping rules."""
+    if location is not None and not isinstance(location, str):
+        raise ValueError("location must be a string or None.")
+
+    has_location = bool(location and location.strip())
+    has_boundary = boundary is not None
+    has_source_listing_id = bool(source_listing_id.strip() if isinstance(source_listing_id, str) else source_listing_id)
+
+    if not has_location and not has_boundary and not has_source_listing_id:
+        raise ValueError("location is required unless boundary or source_listing_id is provided.")
+
+    if has_location and has_boundary:
+        raise ValueError("location and boundary cannot both be provided.")
+
+
+def _validate_finite_number(val, name: str) -> None:
+    """Reject booleans, non-numeric types, and non-finite floats (NaN/Inf)."""
+    if isinstance(val, bool) or not isinstance(val, numbers.Real):
+        raise ValueError(f"{name} must be a finite number, got {val!r}.")
+    try:
+        finite = math.isfinite(val)
+    except OverflowError:
+        finite = False
+    if not finite:
+        raise ValueError(f"{name} must be a finite number, got {val!r}.")
+
+
+def _validate_positive_finite(val, name: str) -> None:
+    """Reject booleans, non-numeric types, non-finite floats, and non-positive values (<= 0)."""
+    _validate_finite_number(val, name)
+    if val <= 0:
+        raise ValueError(f"{name} must be positive, got {val!r}.")
+
+
 def validate_filters(
     beds_min: int | None = None,
     beds_max: int | None = None,
@@ -402,8 +545,14 @@ def validate_filters(
     lot_sqft_max: int | None = None,
     year_built_min: int | None = None,
     year_built_max: int | None = None,
+    sold_price_min: int | None = None,
+    sold_price_max: int | None = None,
+    garage_min: int | None = None,
+    garage_max: int | None = None,
+    hoa_fee_min: int | None = None,
+    hoa_fee_max: int | None = None,
 ) -> None:
-    """Validate that min values are less than max values for range filters."""
+    """Validate that range filter bounds are finite, non-negative, and min <= max."""
     ranges = [
         ("beds", beds_min, beds_max),
         ("baths", baths_min, baths_max),
@@ -411,23 +560,258 @@ def validate_filters(
         ("price", price_min, price_max),
         ("lot_sqft", lot_sqft_min, lot_sqft_max),
         ("year_built", year_built_min, year_built_max),
+        ("sold_price", sold_price_min, sold_price_max),
+        ("garage", garage_min, garage_max),
+        ("hoa_fee", hoa_fee_min, hoa_fee_max),
     ]
 
     for name, min_val, max_val in ranges:
+        if min_val is not None:
+            _validate_finite_number(min_val, f"{name}_min")
+            if min_val < 0:
+                raise ValueError(f"{name}_min ({min_val}) cannot be negative.")
+        if max_val is not None:
+            _validate_finite_number(max_val, f"{name}_max")
+            if max_val < 0:
+                raise ValueError(f"{name}_max ({max_val}) cannot be negative.")
         if min_val is not None and max_val is not None and min_val > max_val:
             raise ValueError(f"{name}_min ({min_val}) cannot be greater than {name}_max ({max_val}).")
 
 
+SERVER_SORT_FIELDS: tuple[str, ...] = (
+    "list_date",
+    "sold_date",
+    "list_price",
+    "sold_price",
+    "sqft",
+    "lot_sqft",
+    "beds",
+    "baths",
+    "year_built",
+    "last_update_date",
+    "open_house_date",
+    "price_reduced_date",
+    "photo_count",
+    "when_indexed",
+)
+
+VALID_SORT_FIELDS: tuple[str, ...] = (*SERVER_SORT_FIELDS, "pending_date")
+
+
+VALID_SEARCH_ENDPOINTS: tuple[str, ...] = ("home_search", "property_search", "closings_search")
+
+VALID_AGGREGATE_FIELDS: tuple[str, ...] = (
+    "city",
+    "county",
+    "postal_code",
+    "prop_type",
+    "source_id",
+    "tags",
+    "exclude_tags",
+    "features_aggregation",
+    "pets",
+    "street_first_letter",
+    "street_full_name",
+)
+
+
+def validate_aggregate_field(field: str, size: int = 20) -> None:
+    """Validate GraphQL SearchAPIAggregateField enum value and positive integer bucket size."""
+    if not isinstance(field, str) or field not in VALID_AGGREGATE_FIELDS:
+        raise ValueError(f"Invalid aggregate field: {field!r}. Valid options: {', '.join(VALID_AGGREGATE_FIELDS)}")
+    if isinstance(size, bool) or not isinstance(size, int) or size < 1:
+        raise ValueError(f"size must be a positive integer (>= 1), got {size!r}.")
+
+
+def validate_market_trends_args(location, return_type: str) -> str:
+    """Validate get_market_trends inputs and return normalized return_type."""
+    valid_return_types = tuple(rt.value for rt in ReturnType)
+    if not isinstance(return_type, str) or return_type.lower() not in valid_return_types:
+        valid_display = ", ".join(repr(rt) for rt in valid_return_types)
+        raise ValueError(f"Invalid return_type: {return_type!r}. Valid options: {valid_display}.")
+    normalized_return_type = return_type.lower()
+
+    if isinstance(location, str):
+        if not location.strip():
+            raise ValueError("location must be a non-empty string or list of strings.")
+    elif isinstance(location, list):
+        for item in location:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError("Each location in location list must be a non-empty string.")
+    else:
+        raise ValueError("location must be a non-empty string or list of strings.")
+
+    if normalized_return_type == ReturnType.pandas.value:
+        _pandas()
+
+    return normalized_return_type
+
+
+def validate_aggregate_args(
+    field: str,
+    size: int,
+    return_type: str,
+    listing_type: ListingType | list[ListingType] | None,
+    has_date_filter: bool,
+    radius: float | None = None,
+) -> str:
+    """Validate aggregate_properties arguments and return normalized return_type."""
+    validate_aggregate_field(field, size)
+    if not isinstance(return_type, str) or return_type.lower() not in ("summary", "raw"):
+        raise ValueError(f"Invalid return_type: {return_type!r}. Valid options: 'summary', 'raw'.")
+    if radius is not None:
+        _validate_positive_finite(radius, "radius")
+
+    if has_date_filter:
+        if listing_type is None:
+            raise ValueError(
+                "Date filters (past_days/date_from/date_to) cannot be combined with listing_type=None "
+                "in aggregate_properties(); specify a single listing_type ('for_sale', 'for_rent', or 'sold')."
+            )
+        unique_types = list(dict.fromkeys(listing_type)) if isinstance(listing_type, list) else [listing_type]
+        if ListingType.PENDING in unique_types:
+            raise ValueError(
+                "Date filters (past_days/date_from/date_to) are not supported with "
+                "listing_type='pending' in aggregate_properties()."
+            )
+        if len(unique_types) != 1:
+            raise ValueError(
+                "Date filters (past_days/date_from/date_to) cannot be combined with multiple "
+                "listing types in aggregate_properties()."
+            )
+        if unique_types[0] not in (ListingType.FOR_SALE, ListingType.FOR_RENT, ListingType.SOLD):
+            raise ValueError(
+                f"Date filters in aggregate_properties() are not supported for "
+                f"listing_type={unique_types[0].value.lower()!r}."
+            )
+
+    return return_type.lower()
+
+
+#: ScraperInput fields that control execution, pagination, output, or client-side post-filtering
+#: (not server-side GraphQL query criteria).
+_ENDPOINT_CONTROL_FIELDS: frozenset[str] = frozenset(
+    {
+        "search_endpoint",
+        "proxy",
+        "return_type",
+        "extra_property_data",
+        "limit",
+        "offset",
+        "parallel",
+        "mls_only",
+        "exclude_pending",
+        "sort_by",
+        "sort_direction",
+        "updated_since",
+        "updated_in_past_hours",
+        "date_from_precision",
+        "date_to_precision",
+    }
+)
+
+#: Server-side search/filter ScraperInput fields explicitly allowlisted per non-default endpoint.
+#: Any future ScraperInput filter is rejected by default on these endpoints unless allowlisted here.
+_ENDPOINT_ALLOWED_FILTER_FIELDS: dict[str, frozenset[str]] = {
+    "closings_search": frozenset(
+        {
+            "location",
+            "listing_type",
+            "boundary",
+            "last_x_days",
+            "date_from",
+            "date_to",
+            "past_hours",
+            "source_id",
+            "source_listing_id",
+        }
+    ),
+    "property_search": frozenset(
+        {
+            "location",
+            "listing_type",
+            "radius",
+            "boundary",
+            "property_type",
+            "last_x_days",
+            "date_from",
+            "date_to",
+            "past_hours",
+            "beds_min",
+            "beds_max",
+            "baths_min",
+            "baths_max",
+            "sqft_min",
+            "sqft_max",
+            "lot_sqft_min",
+            "lot_sqft_max",
+            "price_min",
+            "price_max",
+            "year_built_min",
+            "year_built_max",
+            "new_construction",
+        }
+    ),
+}
+
+
+def validate_search_endpoint(search_endpoint: str, scraper_input=None) -> None:
+    """Validate search_endpoint and enforce per-endpoint filter allowlists before any network call."""
+    if not isinstance(search_endpoint, str) or search_endpoint not in VALID_SEARCH_ENDPOINTS:
+        raise ValueError(
+            f"Invalid search_endpoint: {search_endpoint!r}. " f"Valid options: {', '.join(VALID_SEARCH_ENDPOINTS)}"
+        )
+
+    if search_endpoint == "home_search" or scraper_input is None:
+        return
+
+    allowed = _ENDPOINT_CONTROL_FIELDS | _ENDPOINT_ALLOWED_FILTER_FIELDS[search_endpoint]
+    unsupported = [
+        field_name
+        for field_name in type(scraper_input).model_fields
+        if field_name not in allowed and getattr(scraper_input, field_name) is not None
+    ]
+    if unsupported:
+        raise ValueError(f"Unsupported filter(s) for search_endpoint={search_endpoint!r}: {', '.join(unsupported)}.")
+
+    lt = scraper_input.listing_type
+    if lt is None:
+        listing_types: list[ListingType] = []
+    elif isinstance(lt, list):
+        listing_types = lt
+    else:
+        listing_types = [lt]
+
+    if search_endpoint == "closings_search":
+        if lt is not None and (len(listing_types) != 1 or listing_types[0] != ListingType.SOLD):
+            raise ValueError(
+                "search_endpoint='closings_search' only supports listing_type=None or listing_type='sold'."
+            )
+    elif search_endpoint == "property_search":
+        if ListingType.PENDING in listing_types:
+            raise ValueError("search_endpoint='property_search' does not support listing_type='pending'.")
+        has_date_filter = any(
+            getattr(scraper_input, field_name) is not None
+            for field_name in ("last_x_days", "date_from", "date_to", "past_hours")
+        )
+        is_exclusively_sold = len(listing_types) == 1 and listing_types[0] == ListingType.SOLD
+        if has_date_filter and not is_exclusively_sold:
+            raise ValueError(
+                "Date filters (past_days/date_from/date_to/past_hours) with "
+                "search_endpoint='property_search' require listing_type='sold'."
+            )
+        if scraper_input.radius is not None:
+            _validate_positive_finite(scraper_input.radius, "radius")
+            if not (scraper_input.location and scraper_input.location.strip()):
+                raise ValueError("radius with search_endpoint='property_search' requires a location.")
+
+
 def validate_sort(sort_by: str | None, sort_direction: str | None = "desc") -> None:
     """Validate sort parameters."""
-    valid_sort_fields = ["list_date", "sold_date", "list_price", "sqft", "beds", "baths", "last_update_date"]
-    valid_directions = ["asc", "desc"]
+    valid_directions = ("asc", "desc")
 
-    if sort_by and sort_by not in valid_sort_fields:
-        raise ValueError(
-            f"Invalid sort_by value: '{sort_by}'. "
-            f"Valid options: {', '.join(valid_sort_fields)}"
-        )
+    if sort_by and sort_by not in VALID_SORT_FIELDS:
+        raise ValueError(f"Invalid sort_by value: '{sort_by}'. " f"Valid options: {', '.join(VALID_SORT_FIELDS)}")
 
     if sort_direction and sort_direction not in valid_directions:
         raise ValueError(
@@ -505,8 +889,8 @@ def extract_timedelta_hours(value) -> int | None:
     if value is None:
         return None
 
-    # Already an int - return as-is
-    if isinstance(value, int):
+    # Already an int (reject booleans) - return as-is
+    if isinstance(value, int) and not isinstance(value, bool):
         return value
 
     # timedelta object - convert to hours
@@ -534,8 +918,8 @@ def extract_timedelta_days(value) -> int | None:
     if value is None:
         return None
 
-    # Already an int - return as-is
-    if isinstance(value, int):
+    # Already an int (reject booleans) - return as-is
+    if isinstance(value, int) and not isinstance(value, bool):
         return value
 
     # timedelta object - convert to days

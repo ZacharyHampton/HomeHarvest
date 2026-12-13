@@ -57,30 +57,51 @@ _SEARCH_HOMES_DATA_BASE = """{
         }
         list_price
     }
+    listing_key
+    other_listings {
+        rdc {
+            listing_id
+            status
+        }
+    }
     flags {
         is_contingent
         is_pending
         is_new_construction
+        is_foreclosure
+        is_short_sale
+        is_coming_soon
+        is_garage_present
+        is_price_reduced
+        is_usda_eligible
     }
     description {
         type
+        sub_type
+        styles
         sqft
         beds
         baths_full
         baths_half
+        baths_3qtr
         lot_sqft
         year_built
         garage
         name
         stories
         text
+        {extra_description_fields}
     }
     source {
         id
         listing_id
+        name
+        type
+        contract_date
     }
     hoa {
         fee
+        historic_fee
     }
     location {
         address {
@@ -88,6 +109,7 @@ _SEARCH_HOMES_DATA_BASE = """{
             street_number
             street_name
             street_suffix
+            street_post_direction
             line
             unit
             city
@@ -98,6 +120,7 @@ _SEARCH_HOMES_DATA_BASE = """{
                 lat
             }
         }
+        street_view_url
         county {
             name
             fips_code
@@ -279,9 +302,15 @@ EXTRA_PROPERTY_FRAGMENT = "fragment HomeExtraData on Home {%s}" % EXTRA_PROPERTY
 
 HOMES_DATA = """%s
 %s
-}""" % (_SEARCH_HOMES_DATA_BASE, EXTRA_PROPERTY_FIELDS)
+}""" % (
+    _SEARCH_HOMES_DATA_BASE.replace("{extra_description_fields}", ""),
+    EXTRA_PROPERTY_FIELDS,
+)
 
 SEARCH_HOMES_DATA = """%s
+when_indexed
+matterport
+price_reduced_date
 price_reduced_amount
 current_estimates {
     source {
@@ -294,7 +323,9 @@ current_estimates {
     date
     isBestHomeValue: isbest_homevalue
 }
-}""" % _SEARCH_HOMES_DATA_BASE
+}""" % _SEARCH_HOMES_DATA_BASE.replace(
+    "{extra_description_fields}", "sold_price"
+)
 
 GENERAL_RESULTS_QUERY = """{
                             count
@@ -352,3 +383,47 @@ SEARCH_SUGGESTIONS_QUERY = """query Search_suggestions($searchInput: SearchSugge
     original_string
   }
 }"""
+
+
+_MARKET_TRENDS_FIELDS = """
+    geo_type
+    slug_id
+    state_code
+    centroid {
+      lat
+      lon
+    }
+    {boundary_field}
+    geo_statistics {
+      housing_market {
+        median_listing_price
+        median_sold_price
+        median_days_on_market
+        median_price_per_sqft
+        median_rent_price
+        listing_count
+        rental_listing_count
+        year_to_year {
+          median_listing_price_percent_change
+          median_days_on_market_percent_change
+        }
+      }
+      geo_stat {
+        elementary_school_rating_average
+        middle_school_rating_average
+        high_school_rating_average
+      }
+    }
+"""
+
+
+def build_market_trends_query(*, batch: bool = False, include_boundary: bool = False) -> str:
+    """Build single (`geo`) or batch (`get_market_trends_by_slug_ids`) market-trends GraphQL query."""
+    fields = _MARKET_TRENDS_FIELDS.replace("{boundary_field}", "boundary" if include_boundary else "")
+    if batch:
+        return f"""query GetMarketTrendsBatch($slug_ids: [String!]!) {{
+  get_market_trends_by_slug_ids(slug_ids: $slug_ids) {{{fields}  }}
+}}"""
+    return f"""query GetGeoMarketTrends($slug_id: String!, $geo_type: String!) {{
+  geo(slug_id: $slug_id, geo_type: $geo_type) {{{fields}  }}
+}}"""

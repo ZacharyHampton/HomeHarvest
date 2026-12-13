@@ -32,8 +32,8 @@ DEFAULT_HEADERS = {
 
 
 class ScraperInput(BaseModel):
-    location: str
-    listing_type: ListingType | list[ListingType] | None
+    location: str | None = None
+    listing_type: ListingType | list[ListingType] | None = None
     property_type: list[SearchPropertyType] | None = None
     radius: float | None = None
     mls_only: bool | None = False
@@ -43,7 +43,7 @@ class ScraperInput(BaseModel):
     date_to: str | None = None
     date_from_precision: str | None = None  # "day" or "hour"
     date_to_precision: str | None = None    # "day" or "hour"
-    foreclosure: bool | None = False
+    foreclosure: bool | None = None
     extra_property_data: bool | None = True
     exclude_pending: bool | None = False
     limit: int = 10000
@@ -82,6 +82,25 @@ class ScraperInput(BaseModel):
     open_house: bool | None = None
     open_house_from: str | None = None
     open_house_to: str | None = None
+
+    # Geo / identity & expanded HomeSearchCriteria filters
+    boundary: dict | None = None
+    source_id: str | list[str] | None = None
+    source_listing_id: str | None = None
+    exclude_property_ids: list[str] | None = None
+    sold_price_min: int | None = None
+    sold_price_max: int | None = None
+    garage_min: int | None = None
+    garage_max: int | None = None
+    hoa_fee_min: int | None = None
+    hoa_fee_max: int | None = None
+    no_hoa_fee: bool | None = None
+    new_construction: bool | None = None
+    short_sale: bool | None = None
+    tags: list[str] | None = None
+    exclude_tags: list[str] | None = None
+    keywords: str | list[str] | None = None
+    search_endpoint: str = "home_search"
 
 
 class Scraper:
@@ -144,6 +163,25 @@ class Scraper:
         self.open_house = scraper_input.open_house
         self.open_house_from = scraper_input.open_house_from
         self.open_house_to = scraper_input.open_house_to
+
+        # Geo / identity & expanded HomeSearchCriteria filters
+        self.boundary = scraper_input.boundary
+        self.source_id = scraper_input.source_id
+        self.source_listing_id = scraper_input.source_listing_id
+        self.exclude_property_ids = scraper_input.exclude_property_ids
+        self.sold_price_min = scraper_input.sold_price_min
+        self.sold_price_max = scraper_input.sold_price_max
+        self.garage_min = scraper_input.garage_min
+        self.garage_max = scraper_input.garage_max
+        self.hoa_fee_min = scraper_input.hoa_fee_min
+        self.hoa_fee_max = scraper_input.hoa_fee_max
+        self.no_hoa_fee = scraper_input.no_hoa_fee
+        self.new_construction = scraper_input.new_construction
+        self.short_sale = scraper_input.short_sale
+        self.tags = scraper_input.tags
+        self.exclude_tags = scraper_input.exclude_tags
+        self.keywords = scraper_input.keywords
+        self.search_endpoint = scraper_input.search_endpoint
 
     def search(self) -> list[Union[Property | dict]]: ...
 

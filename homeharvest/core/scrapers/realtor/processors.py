@@ -17,6 +17,9 @@ from ..models import (
     ReturnType
 )
 from .parsers import (
+    _to_int,
+    _parse_datetime,
+    parse_details,
     parse_open_houses,
     parse_units,
     parse_tax_record,
@@ -26,35 +29,12 @@ from .parsers import (
     parse_address,
     parse_description,
     calculate_days_on_mls,
-    process_alt_photos
+    process_alt_photos,
 )
 
 
 def _parse_fulfillment_id(fulfillment_id: str | None) -> str | None:
     return fulfillment_id if fulfillment_id and fulfillment_id != "0" else None
-
-
-def _to_int(value) -> int | None:
-    """Round a numeric API value (often a float) to int, keeping None."""
-    if value is None:
-        return None
-    try:
-        return int(round(float(value)))
-    except (TypeError, ValueError):
-        return None
-
-
-def _parse_datetime(value: str | None) -> datetime | None:
-    """Parse an ISO date / datetime string from the API into a naive datetime."""
-    if not value:
-        return None
-    try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).replace(tzinfo=None)
-    except (ValueError, AttributeError):
-        try:
-            return datetime.strptime(value[:10], "%Y-%m-%d")
-        except (ValueError, TypeError):
-            return None
 
 
 def process_buyers(buyers: list[dict] | None, advertisers: Advertisers | None) -> Advertisers | None:
@@ -138,20 +118,18 @@ def process_property(result: dict, mls_only: bool = False, extra_property_data: 
                     exclude_pending: bool = False, listing_type: ListingType = ListingType.FOR_SALE,
                     get_key_func=None, process_extra_property_details_func=None) -> Property | None:
     """Process property data from GraphQL response"""
-    mls = result["source"].get("id") if "source" in result and isinstance(result["source"], dict) else None
+    source = result.get("source") if isinstance(result.get("source"), dict) else {}
+    mls = source.get("id")
 
     if not mls and mls_only:
         return None
 
-    able_to_get_lat_long = (
-        result
-        and result.get("location")
-        and result["location"].get("address")
-        and result["location"]["address"].get("coordinate")
-    )
+    location = result.get("location") if isinstance(result.get("location"), dict) else {}
+    able_to_get_lat_long = result and location and location.get("address") and location["address"].get("coordinate")
 
-    is_pending = result["flags"].get("is_pending")
-    is_contingent = result["flags"].get("is_contingent")
+    flags_data = result.get("flags") if isinstance(result.get("flags"), dict) else None
+    is_pending = flags_data.get("is_pending") if flags_data else None
+    is_contingent = flags_data.get("is_contingent") if flags_data else None
 
     if (is_pending or is_contingent) and (exclude_pending and listing_type != ListingType.PENDING):
         return None
@@ -174,64 +152,145 @@ def process_property(result: dict, mls_only: bool = False, extra_property_data: 
         else None
     )
 
+    hoa = result.get("hoa") if isinstance(result.get("hoa"), dict) else {}
+    other_listings_raw = result.get("other_listings")
+    parsed_details = parse_details(result.get("details"))
+
+    tax = prop_details.get("tax")
+    if tax is None and parsed_details is not None:
+        tax = parsed_details.annual_tax_amount
+
+    original_list_price = prop_details.get("original_list_price")
+    if original_list_price is None and parsed_details is not None:
+        original_list_price = parsed_details.original_list_price
+
+    tax_record_raw = result.get("tax_record") if isinstance(result.get("tax_record"), dict) else {}
+    parcel_info_raw = location.get("parcel") if isinstance(location.get("parcel"), dict) else {}
+    parcel_number = next(
+        (
+            candidate.strip()
+            for candidate in (
+                tax_record_raw.get("apn"),
+                tax_record_raw.get("tax_parcel_id"),
+                parcel_info_raw.get("parcel_id"),
+                parsed_details.parcel_number if parsed_details is not None else None,
+            )
+            if isinstance(candidate, str) and candidate.strip()
+        ),
+        None,
+    )
+
+    contract_date = (
+        parsed_details.purchase_contract_date
+        if parsed_details is not None and parsed_details.purchase_contract_date is not None
+        else _parse_datetime(source.get("contract_date"))
+    )
+
+    mls_dom = parsed_details.mls_days_on_market if parsed_details is not None else None
+    computed_dom = calculate_days_on_mls(result)
+    days_on_mls = computed_dom if computed_dom is not None else mls_dom
+
     realty_property = Property(
         mls=mls,
-        mls_id=(
-            result["source"].get("listing_id")
-            if "source" in result and isinstance(result["source"], dict)
-            else None
-        ),
+        mls_id=source.get("listing_id"),
+        mls_name=source.get("name"),
+        source_type=source.get("type"),
+        contract_date=contract_date,
         property_url=result["href"],
         property_id=property_id,
         listing_id=result.get("listing_id"),
+        listing_key=result.get("listing_key"),
         permalink=result.get("permalink"),
         status=("PENDING" if is_pending else "CONTINGENT" if is_contingent else result["status"].upper()),
         list_price=result["list_price"],
         list_price_min=result["list_price_min"],
         list_price_max=result["list_price_max"],
-        list_date=(datetime.fromisoformat(result["list_date"].replace('Z', '+00:00') if result["list_date"].endswith('Z') else result["list_date"]) if result.get("list_date") else None),
+        list_date=(
+            datetime.fromisoformat(
+                result["list_date"].replace("Z", "+00:00") if result["list_date"].endswith("Z") else result["list_date"]
+            )
+            if result.get("list_date")
+            else None
+        ),
         prc_sqft=result.get("price_per_sqft"),
-        last_sold_date=(datetime.fromisoformat(result["last_sold_date"].replace('Z', '+00:00') if result["last_sold_date"].endswith('Z') else result["last_sold_date"]) if result.get("last_sold_date") else None),
-        pending_date=(datetime.fromisoformat(result["pending_date"].replace('Z', '+00:00') if result["pending_date"].endswith('Z') else result["pending_date"]) if result.get("pending_date") else None),
-        last_status_change_date=(datetime.fromisoformat(result["last_status_change_date"].replace('Z', '+00:00') if result["last_status_change_date"].endswith('Z') else result["last_status_change_date"]) if result.get("last_status_change_date") else None),
-        last_update_date=(datetime.fromisoformat(result["last_update_date"].replace('Z', '+00:00') if result["last_update_date"].endswith('Z') else result["last_update_date"]) if result.get("last_update_date") else None),
-        new_construction=result["flags"].get("is_new_construction") is True,
-        hoa_fee=(result["hoa"]["fee"] if result.get("hoa") and isinstance(result["hoa"], dict) else None),
-        latitude=(result["location"]["address"]["coordinate"].get("lat") if able_to_get_lat_long else None),
-        longitude=(result["location"]["address"]["coordinate"].get("lon") if able_to_get_lat_long else None),
+        last_sold_date=(
+            datetime.fromisoformat(
+                result["last_sold_date"].replace("Z", "+00:00")
+                if result["last_sold_date"].endswith("Z")
+                else result["last_sold_date"]
+            )
+            if result.get("last_sold_date")
+            else None
+        ),
+        pending_date=(
+            datetime.fromisoformat(
+                result["pending_date"].replace("Z", "+00:00")
+                if result["pending_date"].endswith("Z")
+                else result["pending_date"]
+            )
+            if result.get("pending_date")
+            else None
+        ),
+        last_status_change_date=(
+            datetime.fromisoformat(
+                result["last_status_change_date"].replace("Z", "+00:00")
+                if result["last_status_change_date"].endswith("Z")
+                else result["last_status_change_date"]
+            )
+            if result.get("last_status_change_date")
+            else None
+        ),
+        last_update_date=(
+            datetime.fromisoformat(
+                result["last_update_date"].replace("Z", "+00:00")
+                if result["last_update_date"].endswith("Z")
+                else result["last_update_date"]
+            )
+            if result.get("last_update_date")
+            else None
+        ),
+        when_indexed=_parse_datetime(result.get("when_indexed")),
+        new_construction=(flags_data.get("is_new_construction") is True) if flags_data else False,
+        hoa_fee=_to_int(hoa.get("fee")),
+        hoa_historic_fee=hoa.get("historic_fee"),
+        latitude=(location["address"]["coordinate"].get("lat") if able_to_get_lat_long else None),
+        longitude=(location["address"]["coordinate"].get("lon") if able_to_get_lat_long else None),
+        street_view_url=location.get("street_view_url"),
         address=parse_address(result, search_type="general_search"),
         description=parse_description(result),
         neighborhoods=parse_neighborhoods(result),
-        county=(result["location"]["county"].get("name") if result["location"]["county"] else None),
-        fips_code=(result["location"]["county"].get("fips_code") if result["location"]["county"] else None),
-        days_on_mls=calculate_days_on_mls(result),
+        county=(location["county"].get("name") if location.get("county") else None),
+        fips_code=(location["county"].get("fips_code") if location.get("county") else None),
+        days_on_mls=days_on_mls,
         nearby_schools=prop_details.get("schools"),
         assessed_value=prop_details.get("assessed_value"),
         estimated_value=estimated_value if estimated_value else None,
         advertisers=advertisers,
-        tax=prop_details.get("tax"),
+        tax=tax,
         tax_history=prop_details.get("tax_history"),
-
         # Price changes
         last_price_change_amount=last_price_change_amount,
         last_price_change_date=_parse_datetime(result.get("last_price_change_date")),
         price_reduced_amount=_to_int(result.get("price_reduced_amount")),
+        price_reduced_date=_parse_datetime(result.get("price_reduced_date")),
         previous_list_price=previous_list_price,
-        original_list_price=prop_details.get("original_list_price"),
+        original_list_price=original_list_price,
         property_history=prop_details.get("property_history"),
-
         # Area / cost estimates
         neighborhood_median_rent=prop_details.get("neighborhood_median_rent"),
         zip_median_rent=prop_details.get("zip_median_rent"),
         insurance_rate=prop_details.get("insurance_rate"),
         property_tax_rate=prop_details.get("property_tax_rate"),
         monthly_home_insurance=prop_details.get("monthly_home_insurance"),
-
         # Additional fields from GraphQL
         mls_status=result.get("mls_status"),
-        last_sold_price=result.get("last_sold_price"),
+        last_sold_price=_to_int(result.get("last_sold_price")),
+        matterport=result.get("matterport"),
+        other_listings=other_listings_raw.get("rdc") if isinstance(other_listings_raw, dict) else None,
         tags=result.get("tags"),
         details=result.get("details"),
+        parsed_details=parsed_details,
+        parcel_number=parcel_number,
         open_houses=parse_open_houses(result.get("open_houses")),
         pet_policy=result.get("pet_policy"),
         units=parse_units(result.get("units")),
@@ -241,11 +300,11 @@ def process_property(result: dict, mls_only: bool = False, extra_property_data: 
         terms=result.get("terms"),
         popularity=result.get("popularity"),
         tax_record=parse_tax_record(result.get("tax_record")),
-        parcel_info=result.get("location", {}).get("parcel"),
+        parcel_info=location.get("parcel"),
         current_estimates=parse_current_estimates(result.get("current_estimates")),
         estimates=parse_estimates(result.get("estimates")),
         photos=result.get("photos"),
-        flags=result.get("flags"),
+        flags=flags_data,
     )
 
     # Sold listings: realtor.com sometimes re-creates the listing record after the sale
@@ -264,7 +323,7 @@ def process_property(result: dict, mls_only: bool = False, extra_property_data: 
             realty_property.days_on_mls = (realty_property.last_sold_date.date() - recovered.date()).days
         else:
             realty_property.list_date = None
-            realty_property.days_on_mls = None
+            realty_property.days_on_mls = mls_dom
 
     # Enhance date precision using last_status_change_date
     # pending_date and last_sold_date only have day-level precision

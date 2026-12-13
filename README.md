@@ -12,9 +12,10 @@
 - **Agent Contacts**: Listing agent and office (and the buyer's agent on sold homes), with phone and email
 - **Data Format**: Structures data to resemble MLS listings
 - **Export Options**: Save as CSV, Excel, or return as Pandas/Pydantic/Raw
-- **Flexible Filtering**: Filter by beds, baths, price, sqft, lot size, year built
+- **Flexible Filtering**: Filter by beds, baths, price, sold price, garage, HOA fee, sqft, lot size, year built, tags, keywords, GeoJSON boundary
 - **Time-Based Queries**: Search by hours, days, or specific date ranges
-- **Sorting**: Sort results by price, date, size, or last update
+- **Sorting**: Sort results by price, date, size, beds/baths, photo count, or last update
+- **Market Trends & Aggregations**: Fetch area market statistics (`get_market_trends()`) and server-side faceted counts (`aggregate_properties()`)
 - **Runs on Cloudflare Workers**: The same `scrape_property()` call works in a Cloudflare Python Worker (Pyodide), no server needed
 
 ![homeharvest](https://github.com/ZacharyHampton/HomeHarvest/assets/78247585/b3d5d727-e67b-4a9f-85d8-1e65fd18620a)
@@ -100,7 +101,8 @@ print(properties[["formatted_address", "next_open_house_start", "agent_name", "a
 
 #### Sorting & Listing Types
 ```py
-# Sort options: list_price, list_date, sqft, beds, baths, last_update_date
+# Sort options: list_date, sold_date, list_price, sold_price, sqft, lot_sqft, beds, baths,
+#   year_built, last_update_date, open_house_date, price_reduced_date, photo_count, when_indexed, pending_date
 # Listing types: "for_sale", "for_rent", "sold", "pending", "off_market", list, or None (common types)
 properties = scrape_property(
     location="Miami, FL",
@@ -109,6 +111,26 @@ properties = scrape_property(
     sort_direction="asc",  # "asc" or "desc"
     limit=100
 )
+```
+
+#### GeoJSON Boundary & Search Endpoints
+```py
+# Search inside a custom GeoJSON Polygon/MultiPolygon/Feature (omit location)
+boundary = {
+    "type": "Polygon",
+    "coordinates": [[
+        [-112.10, 33.40], [-111.90, 33.40], [-111.90, 33.55], [-112.10, 33.55], [-112.10, 33.40]
+    ]]
+}
+sold_in_box = scrape_property(
+    boundary=boundary,
+    listing_type="sold",
+    sold_price_min=250000,
+    sold_price_max=600000,
+)
+
+# Query alternative GraphQL search endpoints ("home_search", "property_search", or "closings_search")
+closings = scrape_property(location="75214", search_endpoint="closings_search", limit=50)
 ```
 
 #### Extra Property Data
@@ -135,6 +157,41 @@ properties = scrape_property(
 # Offset for chunks: rows 200-399
 properties = scrape_property(location="Los Angeles, CA", listing_type="for_sale", offset=200, limit=200)
 ```
+
+### Market Trends (`get_market_trends`)
+Fetch median prices, days on market, YoY changes, inventory counts, school rating averages, and optional GeoJSON boundaries for one or more locations.
+
+```py
+from homeharvest import get_market_trends
+
+# Single geography as a MarketTrends Pydantic model (with GeoJSON boundary)
+trends = get_market_trends("75214", include_boundary=True, return_type="pydantic")
+print(trends.median_listing_price, trends.median_days_on_market, trends.boundary["type"])
+
+# Batch lookup across multiple geographies (return_type: "pydantic", "raw", or "pandas")
+batch = get_market_trends(["75214", "Dallas, TX"], return_type="pandas")
+```
+
+`MarketTrends` fields: `slug_id`, `geo_type`, `state_code`, `latitude`, `longitude`, `median_listing_price`, `median_sold_price`, `median_price_per_sqft`, `median_days_on_market`, `median_rent_price`, `listing_count`, `rental_listing_count`, `median_listing_price_yoy_pct`, `median_days_on_market_yoy_pct`, `elementary_school_rating_avg`, `middle_school_rating_avg`, `high_school_rating_avg`, `boundary`.
+
+### Property Aggregations (`aggregate_properties`)
+Fetch server-side faceted property counts (`limit: 0`) without downloading individual listings.
+
+```py
+from homeharvest import aggregate_properties
+
+summary = aggregate_properties(
+    location="75214",
+    field="prop_type",
+    listing_type="for_sale",
+    return_type="summary",  # "summary" -> {"total", "field", "buckets"} or "raw" -> {"total", "field", "aggregation"}
+)
+print(summary["total"], summary["buckets"])
+```
+
+- Valid `field` choices: `city`, `county`, `postal_code`, `prop_type`, `source_id`, `tags`, `exclude_tags`, `features_aggregation`, `pets`, `street_first_letter`, `street_full_name`.
+- Defaults: `field="prop_type"`, `size=20` (maximum number of facet buckets to return), `listing_type="for_sale"`, `return_type="summary"`.
+- Supported filter and scoping options: `listing_type`, `property_type`, `boundary`, `radius`, `beds_min`/`max`, `baths_min`/`max`, `sqft_min`/`max`, `price_min`/`max`, `sold_price_min`/`max`, `lot_sqft_min`/`max`, `year_built_min`/`max`, `garage_min`/`max`, `hoa_fee_min`/`max`, `no_hoa_fee`, `new_construction`, `foreclosure`, `short_sale`, `tags`, `exclude_tags`, `keywords`, `source_id`, `past_days`, `date_from`/`date_to` (day-level server-side granularity), and `proxy`. Unlike `scrape_property()`, `aggregate_properties()` does not accept `source_listing_id`, `exclude_property_ids`, `open_house`, or `past_hours`.
 
 ### Cloudflare Python Workers
 HomeHarvest runs in a [Cloudflare Python Worker](https://developers.cloudflare.com/workers/languages/python/) (Pyodide) with no code changes. Requests go through the Workers `fetch` API, and pages are fetched one at a time (there are no threads). Use `return_type="pydantic"` or `"raw"`: pandas and httpx2 are not installed there. The free [open house list](https://homeharvestdata.com/free-tools/open-house-list) runs this way.
@@ -185,8 +242,9 @@ for prop in properties[:5]:
 
 ### Parameters for `scrape_property()`
 ```
-Required
-├── location (str): Flexible location search - accepts any of these formats:
+Location / Scoping (provide location, boundary, or source_listing_id)
+├── location (str | None): Flexible location search - optional when `boundary` or `source_listing_id` is provided
+│    (cannot be combined with `boundary`). Accepts any of these formats:
 │    - ZIP code: "92104"
 │    - City: "San Diego" or "San Francisco"
 │    - City, State (abbreviated or full): "San Diego, CA" or "San Diego, California"
@@ -194,6 +252,14 @@ Required
 │    - Neighborhood: "Downtown San Diego"
 │    - County: "San Diego County"
 │    - State (no support for abbreviated): "California"
+│
+├── boundary (dict | None): GeoJSON Polygon, MultiPolygon, or Feature dict (cannot be combined with `location`)
+│
+├── source_id (str | list[str] | None): Filter by MLS source ID(s)
+│
+├── source_listing_id (str | None): Filter by a specific MLS listing ID (can be used without `location`)
+│
+├── exclude_property_ids (list[str] | None): Exclude specific Realtor.com property IDs from results
 │
 ├── listing_type (str | list[str] | None): Choose the type of listing.
 │    - 'for_sale'
@@ -268,6 +334,27 @@ Optional
 ├── price_min, price_max (integer): Filter by listing price
 │    Example: price_min=200000, price_max=500000 ($200k-$500k)
 │
+├── sold_price_min, sold_price_max (integer): Filter by sold price
+│    Example: sold_price_min=200000, sold_price_max=350000
+│
+├── garage_min, garage_max (integer): Filter by number of garage spaces
+│    Example: garage_min=2, garage_max=3
+│
+├── hoa_fee_min, hoa_fee_max (integer): Filter by monthly HOA fee
+│    Example: hoa_fee_min=0, hoa_fee_max=300
+│
+├── no_hoa_fee (True/False): If True, filter to properties without an HOA fee (or False to exclude them)
+│
+├── new_construction (True/False): Filter by new construction status (True = only new construction, False = exclude)
+│
+├── short_sale (True/False): Filter by short sale status (True = only short sales, False = exclude)
+│
+├── tags (list[str]): Require properties matching these Realtor.com feature tags (e.g. ["pool", "waterfront"])
+│
+├── exclude_tags (list[str]): Exclude properties matching these Realtor.com feature tags
+│
+├── keywords (str | list[str]): Filter by keyword(s) in listing text/features
+│
 ├── lot_sqft_min, lot_sqft_max (integer): Filter by lot size in square feet
 │    Example: lot_sqft_min=5000, lot_sqft_max=10000 (5,000-10,000 sq ft lot)
 │
@@ -275,16 +362,21 @@ Optional
 │    Example: year_built_min=2000, year_built_max=2024 (built between 2000-2024)
 │
 ├── sort_by (string): Sort results by field
-│    Options: 'list_date', 'sold_date', 'list_price', 'sqft', 'beds', 'baths', 'last_update_date'
+│    Server-side options: 'list_date', 'sold_date', 'list_price', 'sold_price', 'sqft', 'lot_sqft', 'beds', 'baths',
+│      'year_built', 'last_update_date', 'open_house_date', 'price_reduced_date', 'photo_count', 'when_indexed'
+│    Client-side option: 'pending_date'
 │    Example: sort_by='list_price'
 │
 ├── sort_direction (string): Sort direction, default is 'desc'
 │    Options: 'asc' (ascending), 'desc' (descending)
 │    Example: sort_direction='asc' (cheapest first)
 │
+├── search_endpoint (string): GraphQL search endpoint to query (default 'home_search')
+│    Options: 'home_search', 'property_search', 'closings_search'
+│
 ├── mls_only (True/False): If set, fetches only MLS listings (mainly applicable to 'sold' listings)
 │
-├── foreclosure (True/False): If set, fetches only foreclosures
+├── foreclosure (True/False): Default None. True fetches only foreclosures; False excludes foreclosures.
 │
 ├── proxy (string): In format 'http://user:pass@host:port'
 │
@@ -315,8 +407,10 @@ Property
 │ ├── listing_id
 │ ├── mls
 │ ├── mls_id
+│ ├── mls_name
 │ ├── mls_status
 │ ├── status
+│ ├── contract_date  # ParsedDetails purchase contract date fallback to source.contract_date
 │ └── permalink
 
 ├── Address Details (Pydantic/Raw):
@@ -417,9 +511,21 @@ Property
 │ ├── parking
 │ ├── terms  # Listing terms
 │ ├── current_estimates  # Platform estimates with sources
-│ └── estimates  # Historical estimates
-
+│ ├── estimates  # Historical estimates
+│ └── parsed_details*  # Structured ParsedDetails extracted from MLS details entries
+│
+├── Appended DataFrame Columns (24 columns appended after the base 88 columns):
+│ ├── mls_name, contract_date, parcel_number, tax_year, subdivision, property_subtype,
+│ ├── architectural_style, construction_materials, roof, foundation, heating, cooling,
+│ ├── water_source, sewer, view, building_area_source, lot_size_source, land_lease,
+│ ├── elementary_school, middle_school, high_school, street_view_url, is_foreclosure, is_short_sale
+│
 * Only available when using return_type='pydantic'
+  `ParsedDetails` fallbacks: when primary fields are absent, `tax` falls back to `annual_tax_amount`,
+  `original_list_price` falls back to `parsed_details.original_list_price`, `days_on_mls` falls back
+  to `mls_days_on_market` when date-based DOM is unavailable, `parcel_number` falls back after
+  `tax_record.apn`/`tax_parcel_id`/`parcel_id` to `parsed_details.parcel_number`, and `contract_date`
+  prefers `purchase_contract_date`.
 ```
 
 ### Exceptions and warnings
