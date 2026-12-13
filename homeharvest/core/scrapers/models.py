@@ -80,22 +80,23 @@ class Address(BaseModel):
     city: str | None = Field(None, description="The name of the city")
     state: str | None = Field(None, description="The name of the state")
     zip: str | None = Field(None, description="zip code")
-    
+
     # Additional address fields from GraphQL
     street_direction: str | None = None
     street_number: str | None = None
     street_name: str | None = None
     street_suffix: str | None = None
-    
+    street_post_direction: str | None = None
+
     @computed_field
     @property
     def formatted_address(self) -> str | None:
         """Computed property that combines full_line, city, state, and zip into a formatted address."""
         parts = []
-        
+
         if self.full_line:
             parts.append(self.full_line)
-        
+
         city_state_zip = []
         if self.city:
             city_state_zip.append(self.city)
@@ -103,13 +104,11 @@ class Address(BaseModel):
             city_state_zip.append(self.state)
         if self.zip:
             city_state_zip.append(self.zip)
-        
+
         if city_state_zip:
             parts.append(", ".join(city_state_zip))
-        
+
         return ", ".join(parts) if parts else None
-
-
 
 
 class Description(BaseModel):
@@ -119,6 +118,7 @@ class Description(BaseModel):
     beds: int | None = Field(None, description="Total number of bedrooms")
     baths_full: int | None = Field(None, description="Total number of full bathrooms (4 parts: Sink, Shower, Bathtub and Toilet)")
     baths_half: int | None = Field(None, description="Total number of 1/2 bathrooms (2 parts: Usually Sink and Toilet)")
+    baths_3qtr: int | None = None
     sqft: int | None = Field(None, description="Square footage of the Home")
     lot_sqft: int | None = Field(None, description="Lot square footage")
     sold_price: int | None = Field(None, description="Sold price of home")
@@ -126,10 +126,12 @@ class Description(BaseModel):
     garage: float | None = Field(None, description="Number of garage spaces")
     stories: int | None = Field(None, description="Number of stories in the building")
     text: str | None = None
-    
+
     # Additional description fields
     name: str | None = None
     type: str | None = None
+    sub_type: str | None = None
+    styles: list[str] | None = None
 
 
 class AgentPhone(BaseModel):
@@ -242,7 +244,7 @@ class Property(BaseModel):
     # Additional fields from GraphQL that aren't currently parsed
     mls_status: str | None = None
     last_sold_price: int | None = None
-    
+
     # Structured data from GraphQL
     open_houses: list[OpenHouse] | None = None
     pet_policy: PetPolicy | None = None
@@ -258,6 +260,20 @@ class Property(BaseModel):
     estimates: HomeEstimates | None = None
     photos: list[dict] | None = None  # Keep as dict for photo structure
     flags: HomeFlags | None = Field(None, description="Home flags for Listing/Property")
+
+    # Additional live SearchHome fields
+    mls_name: str | None = None
+    source_type: str | None = None
+    contract_date: datetime | None = None
+    listing_key: str | None = None
+    when_indexed: datetime | None = None
+    price_reduced_date: datetime | None = None
+    hoa_historic_fee: bool | None = None
+    street_view_url: str | None = None
+    matterport: bool | None = None
+    other_listings: list[dict] | None = None
+    parsed_details: ParsedDetails | None = None
+    parcel_number: str | None = None
 
 
 # Specialized models for GraphQL types
@@ -304,6 +320,9 @@ class HomeFlags(BaseModel):
     is_new_listing: bool | None = None
     is_price_reduced: bool | None = None
     is_foreclosure: bool | None = None
+    is_short_sale: bool | None = None
+    is_garage_present: bool | None = None
+    is_usda_eligible: bool | None = None
 
 
 class PopularityPeriod(BaseModel):
@@ -384,6 +403,43 @@ class HomeDetails(BaseModel):
     parent_category: str | None = None
 
 
+class ParsedDetails(BaseModel):
+    """Structured fields extracted from MLS `details[].text[]` entries."""
+
+    # Transaction / Tax
+    annual_tax_amount: int | None = None
+    tax_year: int | None = None
+    parcel_number: str | None = None
+    purchase_contract_date: datetime | None = None
+    original_list_price: int | None = None
+    mls_days_on_market: int | None = None
+    cumulative_days_on_market: int | None = None
+
+    # Structure & Systems
+    architectural_style: str | None = None
+    construction_materials: str | None = None
+    roof: str | None = None
+    foundation: str | None = None
+    heating: str | None = None
+    cooling: str | None = None
+    flooring: str | None = None
+    fireplaces: int | None = None
+    building_area_source: str | None = None
+    lot_size_source: str | None = None
+    property_condition: str | None = None
+    property_subtype: str | None = None
+
+    # Site / Utilities / Community
+    water_source: str | None = None
+    sewer: str | None = None
+    view: str | None = None
+    subdivision: str | None = None
+    land_lease: bool | None = None
+    elementary_school: str | None = None
+    middle_school: str | None = None
+    high_school: str | None = None
+
+
 class UnitDescription(BaseModel):
     baths_consolidated: str | None = None
     baths: float | None = None  # Changed to float to handle values like 2.5
@@ -400,3 +456,26 @@ class Unit(BaseModel):
     description: UnitDescription | None = None
     photos: list[dict] | None = None  # Keep as dict for photo structure
     list_price: int | None = None
+
+
+class MarketTrends(BaseModel):
+    """Housing market statistics and optional boundary for a geographic area."""
+
+    slug_id: str | None = None
+    geo_type: str | None = None
+    state_code: str | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    median_listing_price: float | None = None
+    median_sold_price: float | None = None
+    median_price_per_sqft: float | None = None
+    median_days_on_market: float | None = None
+    median_rent_price: float | None = None
+    listing_count: int | None = None
+    rental_listing_count: int | None = None
+    median_listing_price_yoy_pct: float | None = None
+    median_days_on_market_yoy_pct: float | None = None
+    elementary_school_rating_avg: float | None = None
+    middle_school_rating_avg: float | None = None
+    high_school_rating_avg: float | None = None
+    boundary: dict | None = None

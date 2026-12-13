@@ -11,6 +11,7 @@ import copy
 import json
 import logging
 import random
+import re
 import threading
 import warnings
 from concurrent.futures import Future, as_completed
@@ -29,12 +30,29 @@ from .. import Scraper, DEFAULT_HEADERS
 from ..http import HttpResponse
 from .. import runtime
 from ....exceptions import AuthenticationError, RateLimitError, HomeHarvestWarning, NetworkError
+from ....utils import (
+    _pandas,
+    _validate_finite_number,
+    _validate_positive_finite,
+    SERVER_SORT_FIELDS as _SERVER_SORT_FIELDS,
+    validate_aggregate_args,
+    validate_market_trends_args,
+    validate_search_endpoint,
+)
 from ..models import (
+    MarketTrends,
     Property,
     ListingType,
-    ReturnType
+    ReturnType,
 )
-from .queries import GENERAL_RESULTS_QUERY, HOMES_DATA, SEARCH_SUGGESTIONS_QUERY, EXTRA_PROPERTY_FRAGMENT
+from .queries import (
+    GENERAL_RESULTS_QUERY,
+    HOMES_DATA,
+    SEARCH_SUGGESTIONS_QUERY,
+    EXTRA_PROPERTY_FRAGMENT,
+    build_market_trends_query,
+)
+from .parsers import _parse_datetime, _to_float, _to_int
 from .processors import (
     process_property,
     process_extra_property_details,
@@ -72,9 +90,44 @@ class RealtorScraper(Scraper):
     RETRY_STATUS_CODES = {429, 500, 502, 503, 504}
 
     #: sort fields the search API accepts (pending_date is sorted client-side only)
-    SERVER_SORT_FIELDS = {"list_date", "sold_date", "list_price", "sqft", "beds", "baths", "last_update_date"}
+    SERVER_SORT_FIELDS = frozenset(_SERVER_SORT_FIELDS)
+
+    _DATE_SORT_FIELD_ATTRS = {
+        "list_date": "list_date",
+        "sold_date": "last_sold_date",
+        "pending_date": "pending_date",
+        "last_update_date": "last_update_date",
+        "price_reduced_date": "price_reduced_date",
+        "when_indexed": "when_indexed",
+    }
+    _DESCRIPTION_SORT_FIELDS = frozenset({"sqft", "lot_sqft", "beds", "year_built"})
+
+    #: Declarative table of search filter criteria -> (graphql_field, kind, attr_spec)
+    _FILTER_SPECS = (
+        ("beds", "range", ("beds_min", "beds_max")),
+        ("baths", "range", ("baths_min", "baths_max")),
+        ("sqft", "range", ("sqft_min", "sqft_max")),
+        ("list_price", "range", ("price_min", "price_max")),
+        ("lot_sqft", "range", ("lot_sqft_min", "lot_sqft_max")),
+        ("year_built", "range", ("year_built_min", "year_built_max")),
+        ("sold_price", "range", ("sold_price_min", "sold_price_max")),
+        ("garage", "range", ("garage_min", "garage_max")),
+        ("hoa_fee", "range", ("hoa_fee_min", "hoa_fee_max")),
+        ("foreclosure", "bool", "foreclosure"),
+        ("no_hoa_fee", "bool", "no_hoa_fee"),
+        ("new_construction", "bool", "new_construction"),
+        ("short_sale", "bool", "short_sale"),
+        ("source_id", "str_list", "source_id"),
+        ("source_listing_id", "str_scalar", "source_listing_id"),
+        ("exclude_property_ids", "str_list", "exclude_property_ids"),
+        ("tags", "str_list", "tags"),
+        ("exclude_tags", "str_list", "exclude_tags"),
+        ("keywords", "str_list", "keywords"),
+        ("boundary", "geojson_var", "boundary"),
+    )
 
     def __init__(self, scraper_input):
+        validate_search_endpoint(scraper_input.search_endpoint, scraper_input)
         super().__init__(scraper_input)
 
     @staticmethod
@@ -221,6 +274,9 @@ class RealtorScraper(Scraper):
             "postal_code": geo.get("postal_code"),
             "county": geo.get("county"),
             "centroid": geo.get("centroid"),
+            "neighborhood": geo.get("neighborhood"),
+            "slug_id": geo.get("slug_id"),
+            "line": geo.get("line"),
         }
 
         if geo.get("area_type") == "address":
@@ -302,54 +358,250 @@ class RealtorScraper(Scraper):
         except Exception:
             return []
 
-    def general_search(
-        self, variables: dict, search_type: str, finish: bool = True
-    ) -> Dict[str, Union[int, Union[list[Property], list[dict]]]]:
+    def _build_property_filters(self) -> tuple[str, list[str], dict]:
+        """Build GraphQL property filter lines, variable declarations, and extra variables."""
+        filters: list[str] = []
+        var_decls: list[str] = []
+        extra_variables: dict = {}
+
+        for gql_field, kind, attr_spec in self._FILTER_SPECS:
+            if kind == "range":
+                min_attr, max_attr = attr_spec
+                min_val = getattr(self, min_attr, None)
+                max_val = getattr(self, max_attr, None)
+                parts = []
+                if min_val is not None:
+                    _validate_finite_number(min_val, min_attr)
+                    parts.append(f"min: {min_val}")
+                if max_val is not None:
+                    _validate_finite_number(max_val, max_attr)
+                    parts.append(f"max: {max_val}")
+                if parts:
+                    filters.append(f"{gql_field}: {{ {' '.join(parts)} }}")
+            elif kind == "bool":
+                val = getattr(self, attr_spec, None)
+                if val is not None:
+                    filters.append(f"{gql_field}: {'true' if val else 'false'}")
+            elif kind == "str_list":
+                val = getattr(self, attr_spec, None)
+                if val is None:
+                    continue
+                if isinstance(val, str):
+                    items = [val] if val else []
+                else:
+                    items = [str(item) for item in val if item is not None and str(item) != ""]
+                if items:
+                    filters.append(f"{gql_field}: {json.dumps(items)}")
+            elif kind == "str_scalar":
+                val = getattr(self, attr_spec, None)
+                if val is not None and str(val).strip() != "":
+                    filters.append(f"{gql_field}: {json.dumps(str(val))}")
+            elif kind == "geojson_var":
+                val = getattr(self, attr_spec, None)
+                if val is not None:
+                    filters.append(f"{gql_field}: ${gql_field}")
+                    var_decls.append(f"${gql_field}: GeoJSON")
+                    extra_variables[gql_field] = val
+
+        return "\n".join(filters), var_decls, extra_variables
+
+    #: Supported resolved area_types per non-default GraphQL search endpoint
+    _ENDPOINT_AREA_TYPES: dict[str, tuple[str, ...]] = {
+        "closings_search": ("postal_code", "city", "address"),
+        "property_search": ("postal_code", "city", "neighborhood", "address"),
+    }
+
+    #: Scope templates `(var_decls, criteria)` for `home_search` search types
+    _HOME_SEARCH_SCOPES: dict[str, tuple[tuple[str, ...], str]] = {
+        "comps": (
+            ("$coordinates: [Float]!", "$radius: String!"),
+            "nearby: {\n                    coordinates: $coordinates\n                    radius: $radius\n                }",
+        ),
+        "area": (
+            ("$search_location: SearchLocation",),
+            "search_location: $search_location",
+        ),
+        "filter": (
+            (),
+            "",
+        ),
+    }
+
+    @staticmethod
+    def _extract_centroid_coords(location_info: dict | None) -> list[float] | None:
+        """Extract validated `[lon, lat]` centroid coordinates from a resolved location dict."""
+        if not isinstance(location_info, dict):
+            return None
+        centroid = location_info.get("centroid")
+        if not isinstance(centroid, dict) or centroid.get("lon") is None or centroid.get("lat") is None:
+            return None
+        lon, lat = centroid["lon"], centroid["lat"]
+        _validate_finite_number(lon, "centroid.lon")
+        _validate_finite_number(lat, "centroid.lat")
+        return [lon, lat]
+
+    def _build_home_search_scope(
+        self, location_info: dict | None, *, require_radius_for_address: bool = False
+    ) -> tuple[str, list[str], str, dict] | None:
+        """Build `(search_type, scope_var_decls, scope_criteria, scope_variables)` for `home_search`.
+
+        Returns None when an address search has no valid centroid coordinates.
         """
-        Handles a location area & returns a list of properties.
+        if location_info is None:
+            search_type = "filter"
+            scope_variables: dict = {}
+        elif location_info.get("area_type") == "address":
+            if require_radius_for_address and self.radius is None:
+                raise ValueError("aggregating a single street address requires radius")
+            coords = self._extract_centroid_coords(location_info)
+            if coords is None:
+                return None
+            search_type = "comps"
+            scope_variables = {
+                "coordinates": coords,  # GeoJSON order: [lon, lat]
+                "radius": f"{self.radius}mi",
+            }
+        else:
+            search_type = "area"
+            scope_variables = {
+                "search_location": {"location": location_info.get("text")},
+            }
 
-        finish=False returns the raw results (no extra details, not processed); pass them
-        to _finish_page later.
-        """
+        scope_var_decls, scope_criteria = self._HOME_SEARCH_SCOPES[search_type]
+        return search_type, list(scope_var_decls), scope_criteria, scope_variables
 
-        date_param = ""
+    def _decompose_location_for_endpoint(self, location_info: dict | None) -> str:
+        """Decompose a handle_location() dict into discrete GraphQL criteria for property_search / closings_search."""
+        if location_info is None:
+            return ""
 
-        # Determine date field based on listing type
-        # Convert listing_type to list for uniform handling
+        allowed_area_types = self._ENDPOINT_AREA_TYPES.get(self.search_endpoint)
+        if allowed_area_types is None:
+            raise ValueError(f"Unsupported search_endpoint: {self.search_endpoint!r}.")
+
+        if self.search_endpoint == "closings_search" and self.radius is not None:
+            raise ValueError("radius is not supported with search_endpoint='closings_search'.")
+
+        area_type = location_info.get("area_type")
+        if area_type not in allowed_area_types:
+            raise ValueError(
+                f"Unsupported location area_type {area_type!r} for search_endpoint={self.search_endpoint!r}. "
+                f"Supported area types: {', '.join(allowed_area_types)}."
+            )
+
+        if self.radius is not None:  #: property_search + radius -> SearchAPINearby
+            _validate_positive_finite(self.radius, "radius")
+            coords = self._extract_centroid_coords(location_info)
+            if coords is None:
+                raise ValueError("radius with search_endpoint='property_search' requires a resolved location centroid.")
+            lon, lat = coords
+            return f"nearby: {{ coordinates: [{lon}, {lat}], radius: {json.dumps(f'{self.radius}mi')} }}"
+
+        if area_type == "postal_code":
+            postal_code = location_info.get("postal_code")
+            if not postal_code:
+                raise ValueError("Resolved postal_code location is missing 'postal_code'.")
+            return f"postal_code: {json.dumps(str(postal_code))}"
+
+        if area_type == "city":
+            city = location_info.get("city")
+            state_code = location_info.get("state_code")
+            if not city or not state_code:
+                raise ValueError("Resolved city location is missing 'city' or 'state_code'.")
+            return f"city: {json.dumps(str(city))}\nstate_code: {json.dumps(str(state_code))}"
+
+        if area_type == "neighborhood":
+            neighborhood = location_info.get("neighborhood")
+            if not neighborhood:
+                raise ValueError("Resolved neighborhood location is missing 'neighborhood'.")
+            parts = [f"name: {json.dumps(str(neighborhood))}"]
+            if location_info.get("city"):
+                parts.append(f"city: {json.dumps(str(location_info['city']))}")
+            if location_info.get("state_code"):
+                parts.append(f"state_code: {json.dumps(str(location_info['state_code']))}")
+            return f"neighborhoods: [{{ {', '.join(parts)} }}]"
+
+        if self.search_endpoint == "property_search":
+            raw_mpr_id = location_info.get("mpr_id")
+            mpr_id = str(raw_mpr_id).strip() if raw_mpr_id is not None else ""
+            if mpr_id:
+                return f"property_id: [{json.dumps(mpr_id)}]"
+
+        raw_line = location_info.get("line")
+        line = str(raw_line).strip() if raw_line is not None else ""
+        if not line:
+            # Fallback heuristic when a response or test mock omits geo.line
+            raw_text = location_info.get("text")
+            line = str(raw_text).split(",")[0].strip() if raw_text is not None else ""
+        if not line:
+            raise ValueError("Resolved address location is missing street 'line' or 'text'.")
+
+        postal_code = location_info.get("postal_code")
+        postal_str = str(postal_code).strip() if postal_code is not None else ""
+        if postal_str:
+            return f"address: {json.dumps(line)}\npostal_code: {json.dumps(postal_str)}"
+
+        city = location_info.get("city")
+        state_code = location_info.get("state_code")
+        city_str = str(city).strip() if city is not None else ""
+        state_str = str(state_code).strip() if state_code is not None else ""
+        if city_str and state_str:
+            return (
+                f"address: {json.dumps(line)}\n"
+                f"city: {json.dumps(city_str)}\n"
+                f"state_code: {json.dumps(state_str)}"
+            )
+
+        raise ValueError(
+            "Resolved address location requires 'postal_code' or both 'city' and 'state_code' "
+            f"for search_endpoint={self.search_endpoint!r}."
+        )
+
+    def _normalize_listing_types(self) -> list[ListingType]:
+        """Return deduplicated list of ListingType values for query criteria construction."""
         if self.listing_type is None:
             # When None, return all common listing types as documented
             # Note: NEW_COMMUNITY, OTHER, and READY_TO_BUILD are excluded as they typically return no results
-            listing_types = [
+            return [
                 ListingType.FOR_SALE,
                 ListingType.FOR_RENT,
                 ListingType.SOLD,
                 ListingType.PENDING,
                 ListingType.OFF_MARKET,
             ]
-            date_field = None  # When no listing_type is specified, skip date filtering
-        elif isinstance(self.listing_type, list):
-            listing_types = self.listing_type
-            # For multiple types, we'll use a general date field or skip
-            date_field = None  # Skip date filtering for mixed types
+        if isinstance(self.listing_type, list):
+            return list(dict.fromkeys(self.listing_type))
+        return [self.listing_type]
+
+    def _build_search_criteria(self) -> tuple[str, list[str], dict]:
+        """Build shared GraphQL query criteria (status, date, property_type, filters, pending, open_house).
+
+        Shared by `general_search()` and `aggregate_properties()` so criteria serialization
+        never drifts between them.
+        """
+        date_param = ""
+        listing_types = self._normalize_listing_types()
+
+        if self.search_endpoint == "closings_search":
+            date_field = "sold_date"
+        elif len(listing_types) == 1 and listing_types[0] == ListingType.SOLD:
+            date_field = "sold_date"
+        elif (
+            self.search_endpoint == "home_search"
+            and len(listing_types) == 1
+            and listing_types[0] in (ListingType.FOR_SALE, ListingType.FOR_RENT)
+        ):
+            date_field = "list_date"
         else:
-            listing_types = [self.listing_type]
-            # Determine date field for single type
-            if self.listing_type == ListingType.SOLD:
-                date_field = "sold_date"
-            elif self.listing_type in [ListingType.FOR_SALE, ListingType.FOR_RENT]:
-                date_field = "list_date"
-            else:  # PENDING or other types
-                # Skip server-side date filtering for PENDING as both pending_date and contract_date
-                # filters are broken in the API. Client-side filtering will be applied later.
-                date_field = None
+            # Skip server-side date filtering for mixed types, PENDING (pending_date/contract_date
+            # filters are broken in the API; client-side filtering applies), or non-sold endpoints.
+            date_field = None
 
         # Build date parameter (expand to full days if hour-based filtering is used)
         if date_field:
-            # Check if we have hour precision (need to extract date part for API, then filter client-side)
             has_hour_precision = (self.date_from_precision == "hour" or self.date_to_precision == "hour")
 
             if has_hour_precision and (self.date_from or self.date_to):
-                # Hour-based datetime filtering: extract date parts for API, client-side filter by hours
                 from datetime import datetime
 
                 min_date = None
@@ -377,12 +629,18 @@ class RealtorScraper(Scraper):
                     date_param = f'{date_field}: {{ max: "{max_date}" }}'
 
             elif self.past_hours:
-                # Query API for past N days (minimum 1 day), client-side filter by hours
-                days = max(1, int(self.past_hours / 24) + 1)  # Round up to cover the full period
+                days = max(1, int(self.past_hours / 24) + 1)
                 date_param = f'{date_field}: {{ min: "$today-{days}D" }}'
 
             elif self.date_from and self.date_to:
-                date_param = f'{date_field}: {{ min: "{self.date_from}", max: "{self.date_to}" }}'
+                date_param = (
+                    f"{date_field}: {{ min: {json.dumps(str(self.date_from))}, "
+                    f"max: {json.dumps(str(self.date_to))} }}"
+                )
+            elif self.date_from:
+                date_param = f"{date_field}: {{ min: {json.dumps(str(self.date_from))} }}"
+            elif self.date_to:
+                date_param = f"{date_field}: {{ max: {json.dumps(str(self.date_to))} }}"
             elif self.last_x_days:
                 date_param = f'{date_field}: {{ min: "$today-{self.last_x_days}D" }}'
 
@@ -391,64 +649,73 @@ class RealtorScraper(Scraper):
             property_types = [pt.value for pt in self.property_type]
             property_type_param = f"type: {json.dumps(property_types)}"
 
-        # Build property filter parameters
-        property_filters = []
+        property_filters_param, var_decls, extra_variables = self._build_property_filters()
 
-        if self.beds_min is not None or self.beds_max is not None:
-            beds_filter = "beds: {"
-            if self.beds_min is not None:
-                beds_filter += f" min: {self.beds_min}"
-            if self.beds_max is not None:
-                beds_filter += f" max: {self.beds_max}"
-            beds_filter += " }"
-            property_filters.append(beds_filter)
+        # Handle PENDING with or_filters
+        # Only use or_filters on home_search when PENDING is the only type or mixed only with FOR_SALE
+        # Using or_filters with other types (SOLD, FOR_RENT, etc.) will exclude those types
+        has_pending = ListingType.PENDING in listing_types
+        other_types = [lt for lt in listing_types if lt not in [ListingType.PENDING, ListingType.FOR_SALE]]
+        use_or_filters = self.search_endpoint == "home_search" and has_pending and len(other_types) == 0
+        pending_or_contingent_param = (
+            "or_filters: { contingent: true, pending: true }" if use_or_filters else ""
+        )
 
-        if self.baths_min is not None or self.baths_max is not None:
-            baths_filter = "baths: {"
-            if self.baths_min is not None:
-                baths_filter += f" min: {self.baths_min}"
-            if self.baths_max is not None:
-                baths_filter += f" max: {self.baths_max}"
-            baths_filter += " }"
-            property_filters.append(baths_filter)
+        # Build status parameter (omitted on closings_search, which has no status field)
+        # For PENDING, we need to query as FOR_SALE with or_filters for pending/contingent
+        if self.search_endpoint == "closings_search":
+            status_param = ""
+        else:
+            status_types = []
+            for lt in listing_types:
+                if lt == ListingType.PENDING:
+                    if ListingType.FOR_SALE not in status_types:
+                        status_types.append(ListingType.FOR_SALE)
+                else:
+                    if lt not in status_types:
+                        status_types.append(lt)
 
-        if self.sqft_min is not None or self.sqft_max is not None:
-            sqft_filter = "sqft: {"
-            if self.sqft_min is not None:
-                sqft_filter += f" min: {self.sqft_min}"
-            if self.sqft_max is not None:
-                sqft_filter += f" max: {self.sqft_max}"
-            sqft_filter += " }"
-            property_filters.append(sqft_filter)
+            if status_types:
+                status_values = [st.value.lower() for st in status_types]
+                if len(status_values) == 1:
+                    status_param = f"status: {status_values[0]}"
+                else:
+                    status_param = f"status: [{', '.join(status_values)}]"
+            else:
+                status_param = ""  # No status parameter means return all types
 
-        if self.price_min is not None or self.price_max is not None:
-            price_filter = "list_price: {"
-            if self.price_min is not None:
-                price_filter += f" min: {self.price_min}"
-            if self.price_max is not None:
-                price_filter += f" max: {self.price_max}"
-            price_filter += " }"
-            property_filters.append(price_filter)
+        open_house_param = self._open_house_param() if self.search_endpoint == "home_search" else ""
 
-        if self.lot_sqft_min is not None or self.lot_sqft_max is not None:
-            lot_sqft_filter = "lot_sqft: {"
-            if self.lot_sqft_min is not None:
-                lot_sqft_filter += f" min: {self.lot_sqft_min}"
-            if self.lot_sqft_max is not None:
-                lot_sqft_filter += f" max: {self.lot_sqft_max}"
-            lot_sqft_filter += " }"
-            property_filters.append(lot_sqft_filter)
+        common_criteria = "\n".join(
+            part
+            for part in (
+                status_param,
+                date_param,
+                property_type_param,
+                property_filters_param,
+                pending_or_contingent_param,
+                open_house_param,
+            )
+            if part
+        )
+        return common_criteria, var_decls, extra_variables
 
-        if self.year_built_min is not None or self.year_built_max is not None:
-            year_built_filter = "year_built: {"
-            if self.year_built_min is not None:
-                year_built_filter += f" min: {self.year_built_min}"
-            if self.year_built_max is not None:
-                year_built_filter += f" max: {self.year_built_max}"
-            year_built_filter += " }"
-            property_filters.append(year_built_filter)
+    def general_search(
+        self,
+        variables: dict,
+        search_type: str,
+        finish: bool = True,
+        scope: tuple[list[str], str] | None = None,
+    ) -> Dict[str, Union[int, Union[list[Property], list[dict]]]]:
+        """
+        Handles a location area & returns a list of properties.
 
-        property_filters_param = "\n".join(property_filters)
+        finish=False returns the raw results (no extra details, not processed); pass them
+        to _finish_page later.
+        """
+        common_criteria, var_decls, extra_variables = self._build_search_criteria()
+        if extra_variables:
+            variables = {**extra_variables, **variables}
 
         # Build sort parameter (fields the API rejects, like pending_date, are sorted client-side only)
         server_sort_by = self.sort_by if self.sort_by in self.SERVER_SORT_FIELDS else None
@@ -459,119 +726,41 @@ class RealtorScraper(Scraper):
         else:
             sort_param = ""  #: prioritize normal fractal sort from realtor
 
-        # Handle PENDING with or_filters
-        # Only use or_filters when PENDING is the only type or mixed only with FOR_SALE
-        # Using or_filters with other types (SOLD, FOR_RENT, etc.) will exclude those types
-        has_pending = ListingType.PENDING in listing_types
-        other_types = [lt for lt in listing_types if lt not in [ListingType.PENDING, ListingType.FOR_SALE]]
-        use_or_filters = has_pending and len(other_types) == 0
-        pending_or_contingent_param = (
-            "or_filters: { contingent: true, pending: true }" if use_or_filters else ""
-        )
-
-        # Build bucket parameter (only use fractal sort if no custom sort is specified)
+        # Build bucket parameter (only home_search accepts bucket; omit on property_search / closings_search)
         bucket_param = ""
-        if not server_sort_by:
+        if self.search_endpoint == "home_search" and not server_sort_by:
             bucket_param = 'bucket: { sort: "fractal_v1.1.3_fr" }'
 
-        # Build status parameter
-        # For PENDING, we need to query as FOR_SALE with or_filters for pending/contingent
-        status_types = []
-        for lt in listing_types:
-            if lt == ListingType.PENDING:
-                if ListingType.FOR_SALE not in status_types:
-                    status_types.append(ListingType.FOR_SALE)
+        if scope is not None or search_type in self._HOME_SEARCH_SCOPES:
+            if scope is not None:
+                scope_var_decls, scope_criteria = scope
             else:
-                if lt not in status_types:
-                    status_types.append(lt)
+                scope_var_decls, scope_criteria = self._HOME_SEARCH_SCOPES[search_type]
 
-        # Build status parameter string
-        if status_types:
-            status_values = [st.value.lower() for st in status_types]
-            if len(status_values) == 1:
-                status_param = f"status: {status_values[0]}"
-            else:
-                status_param = f"status: [{', '.join(status_values)}]"
-        else:
-            status_param = ""  # No status parameter means return all types
+            if search_type == "comps":  #: comps search, came from an address
+                query_var_decls = [*scope_var_decls, "$offset: Int!", *var_decls]
+                search_args = sort_param
+            elif search_type == "area":  #: general search, came from a general location
+                query_var_decls = [*scope_var_decls, "$offset: Int", *var_decls]
+                search_args = "\n".join(part for part in (bucket_param, sort_param) if part)
+            else:  #: filter-scoped search (boundary / source_listing_id / decomposed endpoint criteria)
+                query_var_decls = [*scope_var_decls, *var_decls, "$offset: Int"]
+                search_args = "\n".join(part for part in (bucket_param, sort_param) if part)
 
-        open_house_param = self._open_house_param()
-
-        is_foreclosure = ""
-
-        if variables.get("foreclosure") is True:
-            is_foreclosure = "foreclosure: true"
-        elif variables.get("foreclosure") is False:
-            is_foreclosure = "foreclosure: false"
-
-        if search_type == "comps":  #: comps search, came from an address
-            query = """query GetHomeSearch(
-                    $coordinates: [Float]!
-                    $radius: String!
-                    $offset: Int!,
-                    ) {
-                        homeSearch: home_search(
-                            query: {
-                                %s
-                                nearby: {
-                                    coordinates: $coordinates
-                                    radius: $radius
-                                }
-                                %s
-                                %s
-                                %s
-                                %s
-                                %s
-                                %s
-                            }
-                            %s
-                            limit: 200
-                            offset: $offset
-                    ) %s
-                }""" % (
-                is_foreclosure,
-                status_param,
-                date_param,
-                property_type_param,
-                property_filters_param,
-                pending_or_contingent_param,
-                open_house_param,
-                sort_param,
-                GENERAL_RESULTS_QUERY,
-            )
-        elif search_type == "area":  #: general search, came from a general location
-            query = """query GetHomeSearch(
-                                $search_location: SearchLocation,
-                                $offset: Int
-                            ) {
-                                homeSearch: home_search(
-                                    query: {
-                                        %s
-                                        search_location: $search_location
-                                        %s
-                                        %s
-                                        %s
-                                        %s
-                                        %s
-                                        %s
-                                    }
-                                    %s
-                                    %s
-                                    limit: 200
-                                    offset: $offset
-                                ) %s
-                            }""" % (
-                is_foreclosure,
-                status_param,
-                date_param,
-                property_type_param,
-                property_filters_param,
-                pending_or_contingent_param,
-                open_house_param,
-                bucket_param,
-                sort_param,
-                GENERAL_RESULTS_QUERY,
-            )
+            var_decl_str = ",\n".join(query_var_decls)
+            query = f"""query GetHomeSearch(
+                    {var_decl_str}
+                ) {{
+                    homeSearch: {self.search_endpoint}(
+                        query: {{
+                            {scope_criteria}
+                            {common_criteria}
+                        }}
+                        {search_args}
+                        limit: 200
+                        offset: $offset
+                    ) {GENERAL_RESULTS_QUERY}
+                }}"""
         else:  #: general search, came from an address
             query = (
                 """query GetHomeSearch(
@@ -658,7 +847,7 @@ class RealtorScraper(Scraper):
             ]
             return [prop for prop in (future.result() for future in futures) if prop]
 
-    def _search_pending_with_dates(self, location_info: dict):
+    def _search_pending_with_dates(self, location_info: dict | None):
         """PENDING + date filter: the API can't filter or sort on pending_date, so fetch the pending
         listings raw, filter them client-side, and only then fetch extra details for the survivors."""
         inner = copy.copy(self)
@@ -689,7 +878,7 @@ class RealtorScraper(Scraper):
         return ""
 
     def _has_date_filter(self) -> bool:
-        return bool(self.last_x_days or self.past_hours or self.date_from or self.date_to)
+        return any(v is not None for v in (self.last_x_days, self.past_hours, self.date_from, self.date_to))
 
     def _split_listing_types(self) -> list[ListingType] | None:
         """Listing types to search one at a time, or None for a single combined search.
@@ -698,6 +887,8 @@ class RealtorScraper(Scraper):
         for_sale / for_rent, pending_date client-side for pending), so a date filter with
         several listing types needs one search per type (issue #143).
         """
+        if self.search_endpoint != "home_search":
+            return None
         if not self._has_date_filter():
             return None
         if self.listing_type is None:
@@ -713,11 +904,20 @@ class RealtorScraper(Scraper):
             self.http.close()  #: drop the pooled connection (it reopens if this scraper is reused)
 
     def _search(self):
-        location_info = self.handle_location()
-        if not location_info:
-            return []
+        has_location = isinstance(self.location, str) and bool(self.location.strip())
+        if has_location:
+            location_info = self.handle_location()
+            if not location_info:
+                return []
+        else:
+            location_info = None
 
-        if location_info["area_type"] == "address" and not self.radius:  #: single address search, non comps
+        if (
+            self.search_endpoint == "home_search"
+            and location_info is not None
+            and location_info.get("area_type") == "address"
+            and not self.radius
+        ):  #: single address search, non comps
             return self.handle_home(location_info["mpr_id"])
 
         #: a one-item list behaves exactly like a single listing type
@@ -730,7 +930,7 @@ class RealtorScraper(Scraper):
 
         return self._search_location(location_info)
 
-    def _search_each_listing_type(self, location_info: dict, listing_types: list[ListingType]):
+    def _search_each_listing_type(self, location_info: dict | None, listing_types: list[ListingType]):
         """Run one search per listing type (each with its own date field), merge, dedupe on property_id."""
         merged = []
         seen = set()
@@ -779,7 +979,12 @@ class RealtorScraper(Scraper):
         return merged[: self.limit]
 
     def _fetch_remaining_pages(
-        self, homes: list | Future, search_variables: dict, search_type: str, total: int
+        self,
+        homes: list | Future,
+        search_variables: dict,
+        search_type: str,
+        total: int,
+        scope: tuple[list[str], str] | None = None,
     ) -> list:
         """Fetch pages after the first. If a page fails (403, 429, network), keep what was
         already fetched, warn, and stop instead of losing the whole search.
@@ -795,11 +1000,13 @@ class RealtorScraper(Scraper):
             return homes.result() if isinstance(homes, Future) else homes
 
         failures: list[tuple[int, Exception]] = []
+        scope_kwargs = {"scope": scope} if scope is not None else {}
 
         def fetch(page_offset: int):
             return self.general_search(
                 variables=search_variables | {"offset": page_offset},
                 search_type=search_type,
+                **scope_kwargs,
             )
 
         if self.parallel:
@@ -848,7 +1055,7 @@ class RealtorScraper(Scraper):
             )
         return homes
 
-    def _search_location(self, location_info: dict):
+    def _search_location(self, location_info: dict | None):
         if (
             self.listing_type == ListingType.PENDING
             and self._has_date_filter()
@@ -856,37 +1063,26 @@ class RealtorScraper(Scraper):
         ):
             return self._search_pending_with_dates(location_info)
 
-        location_type = location_info["area_type"]
-
-        search_variables = {
+        search_variables: dict = {
             "offset": self.offset,
         }
+        scope: tuple[list[str], str] | None = None
 
-        search_type = "comps" if location_type == "address" else "area"
-
-        if location_type == "address":  #: general search, comps (radius)
-            if not location_info.get("centroid"):
+        if self.search_endpoint != "home_search":
+            scope = ([], self._decompose_location_for_endpoint(location_info))
+            search_type = "filter"
+        else:
+            home_scope = self._build_home_search_scope(location_info)
+            if home_scope is None:
                 return []
-
-            centroid = location_info["centroid"]
-            coordinates = [centroid["lon"], centroid["lat"]]  # GeoJSON order: [lon, lat]
-            search_variables |= {
-                "coordinates": coordinates,
-                "radius": "{}mi".format(self.radius),
-            }
-
-        else:  #: general search (city, county, postal_code, etc.)
-            search_variables |= {
-                "search_location": {"location": location_info.get("text")},
-            }
-
-        if self.foreclosure:
-            search_variables["foreclosure"] = self.foreclosure
+            search_type, _, _, scope_variables = home_scope
+            search_variables |= scope_variables
 
         #: with extra details, fetch the first page's details while the later pages download
         overlap = self.parallel and self.extra_property_data and not self._defer_extra_property_data
 
-        result = self.general_search(search_variables, search_type=search_type, finish=not overlap)
+        scope_kwargs = {"scope": scope} if scope is not None else {}
+        result = self.general_search(search_variables, search_type=search_type, finish=not overlap, **scope_kwargs)
         total = result["total"]
         homes = result["properties"]
         more_pages = self.offset + self.DEFAULT_PAGE_SIZE < min(total, self.offset + self.limit)
@@ -895,11 +1091,11 @@ class RealtorScraper(Scraper):
         if overlap and more_pages:
             with runtime.new_executor(1) as first_page_pool:
                 first_page = first_page_pool.submit(self._finish_page, homes)
-                homes = self._fetch_remaining_pages(first_page, search_variables, search_type, total)
+                homes = self._fetch_remaining_pages(first_page, search_variables, search_type, total, scope=scope)
         elif overlap:
             homes = self._finish_page(homes)
         elif more_pages:
-            homes = self._fetch_remaining_pages(homes, search_variables, search_type, total)
+            homes = self._fetch_remaining_pages(homes, search_variables, search_type, total, scope=scope)
 
         # Apply client-side hour-based filtering if needed
         # (API only supports day-level filtering, so we post-filter for hour precision)
@@ -993,7 +1189,7 @@ class RealtorScraper(Scraper):
 
     def _get_date_field_for_listing_type(self):
         """Get the appropriate date field name for the current listing type."""
-        if self.listing_type == ListingType.SOLD:
+        if self.search_endpoint == "closings_search" or self.listing_type == ListingType.SOLD:
             return 'last_sold_date'
         elif self.listing_type == ListingType.PENDING:
             return 'pending_date'
@@ -1041,16 +1237,16 @@ class RealtorScraper(Scraper):
         For contingent properties without pending_date, tries fallback date fields."""
         if not homes:
             return homes
-            
+
         from datetime import datetime, timedelta
-        
+
         # Determine date range for filtering
         date_range = self._get_date_range()
         if not date_range:
             return homes
-            
+
         filtered_homes = []
-        
+
         for home in homes:
             # pending_date, falling back to last_status_change_date (when a contingent
             # listing without a pending_date went contingent)
@@ -1061,13 +1257,13 @@ class RealtorScraper(Scraper):
                 if self._is_contingent(home):
                     filtered_homes.append(home)  # Include contingent without date filter
                 continue
-            
+
             # Check if property date falls within the specified range
             if self._is_date_in_range(property_date, date_range):
                 filtered_homes.append(home)
-                
+
         return filtered_homes
-    
+
     def _get_pending_date(self, home):
         """Extract pending_date from a home property (handles both dict and Property object)."""
         if isinstance(home, dict):
@@ -1075,8 +1271,7 @@ class RealtorScraper(Scraper):
         else:
             # Assume it's a Property object
             return getattr(home, 'pending_date', None)
-    
-    
+
     def _is_contingent(self, home):
         """Check if a property is contingent."""
         if isinstance(home, dict):
@@ -1152,7 +1347,7 @@ class RealtorScraper(Scraper):
             except ValueError:
                 return None
         return None
-    
+
     def _extract_property_date_for_filtering(self, home):
         """Extract pending_date from a property for filtering.
         
@@ -1162,24 +1357,24 @@ class RealtorScraper(Scraper):
         if date_value:
             return self._parse_date_value(date_value)
         return None
-    
+
     def _parse_date_value(self, date_value):
         """Parse a date value (string or datetime) into a timezone-naive datetime object."""
         from datetime import datetime
-        
+
         if isinstance(date_value, datetime):
             return date_value.replace(tzinfo=None)
-        
+
         if not isinstance(date_value, str):
             return None
-            
+
         try:
             # Handle timezone indicators
             if date_value.endswith('Z'):
                 date_value = date_value[:-1] + '+00:00'
             elif '.' in date_value and date_value.endswith('Z'):
                 date_value = date_value.replace('Z', '+00:00')
-            
+
             # Try ISO format first
             try:
                 parsed_date = datetime.fromisoformat(date_value)
@@ -1187,10 +1382,10 @@ class RealtorScraper(Scraper):
             except ValueError:
                 # Try simple datetime format: '2025-08-29 00:00:00'
                 return datetime.strptime(date_value, '%Y-%m-%d %H:%M:%S')
-                
+
         except (ValueError, AttributeError):
             return None
-    
+
     def _is_date_in_range(self, date_obj, date_range):
         """Check if a datetime object falls within the specified date range."""
         if date_range['type'] == 'since':
@@ -1246,8 +1441,77 @@ class RealtorScraper(Scraper):
         # No optimization applicable, continue pagination
         return True
 
+    @staticmethod
+    def _get_field(obj, name: str):
+        """Read a key from a dict or an attribute from a model object."""
+        if obj is None:
+            return None
+        return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+
+    @classmethod
+    def _extract_sort_value(cls, home, sort_by: str):
+        """Extract and normalize a sort key from either a raw dict or a Property model."""
+        if sort_by in cls._DATE_SORT_FIELD_ATTRS:
+            return _parse_datetime(cls._get_field(home, cls._DATE_SORT_FIELD_ATTRS[sort_by]))
+
+        if sort_by == "open_house_date":
+            open_houses = cls._get_field(home, "open_houses") or ()
+            valid_dates = [
+                parsed
+                for oh in open_houses
+                if (parsed := _parse_datetime(cls._get_field(oh, "start_date"))) is not None
+            ]
+            return min(valid_dates) if valid_dates else None
+
+        if sort_by == "sold_price":
+            desc = cls._get_field(home, "description")
+            desc_sold = cls._get_field(desc, "sold_price")
+            return desc_sold if desc_sold is not None else cls._get_field(home, "last_sold_price")
+
+        if sort_by in cls._DESCRIPTION_SORT_FIELDS:
+            return cls._get_field(cls._get_field(home, "description"), sort_by)
+
+        if sort_by == "baths":
+            desc = cls._get_field(home, "description")
+            if desc is None:
+                return None
+            full = _to_int(cls._get_field(desc, "baths_full"))
+            half = _to_int(cls._get_field(desc, "baths_half"))
+            qtr = _to_int(cls._get_field(desc, "baths_3qtr"))
+            if any(v is not None for v in (full, half, qtr)):
+                return (full or 0) + (qtr or 0) * 0.75 + (half or 0) * 0.5
+            raw_baths = cls._get_field(desc, "baths")
+            if raw_baths is None:
+                raw_baths = cls._get_field(desc, "baths_consolidated")
+            return _to_float(raw_baths)
+
+        if sort_by == "photo_count":
+            explicit = cls._get_field(home, "photo_count")
+            if explicit is not None:
+                return _to_int(explicit)
+            desc = cls._get_field(home, "description")
+            primary_photo = cls._get_field(desc, "primary_photo")
+            if primary_photo is None:
+                primary_photo = cls._get_field(home, "primary_photo")
+            has_primary = (
+                bool(primary_photo.get("href")) if isinstance(primary_photo, dict) else primary_photo is not None
+            )
+            photo_list = next(
+                (
+                    seq
+                    for seq in (cls._get_field(home, "photos"), cls._get_field(desc, "alt_photos"))
+                    if isinstance(seq, list)
+                ),
+                None,
+            )
+            if photo_list is not None:
+                return len(photo_list) if photo_list else (1 if has_primary else 0)
+            return 1 if has_primary else None
+
+        return cls._get_field(home, sort_by)
+
     def _apply_sort(self, homes):
-        """Apply client-side sorting to ensure results are properly ordered.
+        """Apply client-side sorting across Property models and raw dicts, keeping None last.
 
         This is necessary because:
         1. Multi-page results need to be re-sorted after concatenation
@@ -1262,48 +1526,17 @@ class RealtorScraper(Scraper):
         if not homes or not self.sort_by:
             return homes
 
-        def get_sort_key(home):
-            """Extract the sort field value from a home (handles both dict and Property object)."""
-            from datetime import datetime
-
-            if isinstance(home, dict):
-                value = home.get(self.sort_by)
+        present = []
+        missing = []
+        for home in homes:
+            key = self._extract_sort_value(home, self.sort_by)
+            if key is None:
+                missing.append(home)
             else:
-                # Property object
-                value = getattr(home, self.sort_by, None)
+                present.append((key, home))
 
-            # Handle None values - push them to the end
-            if value is None:
-                # Use a sentinel value that sorts to the end
-                return (1, 0) if self.sort_direction == "desc" else (1, float('inf'))
-
-            # For datetime fields, convert string to datetime for proper sorting
-            if self.sort_by in ['list_date', 'sold_date', 'pending_date', 'last_update_date']:
-                if isinstance(value, str):
-                    try:
-                        # Handle timezone indicators
-                        date_value = value
-                        if date_value.endswith('Z'):
-                            date_value = date_value[:-1] + '+00:00'
-                        parsed_date = datetime.fromisoformat(date_value)
-                        # Normalize to timezone-naive for consistent comparison
-                        return 0, parsed_date.replace(tzinfo=None)
-                    except (ValueError, AttributeError):
-                        # If parsing fails, treat as None
-                        return (1, 0) if self.sort_direction == "desc" else (1, float('inf'))
-                # Handle datetime objects directly (normalize timezone)
-                if isinstance(value, datetime):
-                    return 0, value.replace(tzinfo=None)
-                return 0, value
-
-            # For numeric fields, ensure we can compare
-            return 0, value
-
-        # Sort the homes
-        reverse = (self.sort_direction == "desc")
-        sorted_homes = sorted(homes, key=get_sort_key, reverse=reverse)
-
-        return sorted_homes
+        present.sort(key=lambda pair: pair[0], reverse=(self.sort_direction == "desc"))
+        return [home for _, home in present] + missing
 
     def _apply_raw_data_filters(self, homes):
         """Apply exclude_pending and mls_only filters for raw data returns.
@@ -1346,7 +1579,6 @@ class RealtorScraper(Scraper):
             filtered_homes.append(home)
 
         return filtered_homes
-
 
     def _fetch_detail_batch(self, property_ids: list[str]) -> dict:
         """One request for up to DETAIL_BATCH_SIZE homes, using a shared fragment to keep the query small."""
@@ -1481,3 +1713,267 @@ class RealtorScraper(Scraper):
             warnings.warn(message, HomeHarvestWarning, stacklevel=2)
 
         return details
+
+    _MARKET_TRENDS_GEO_TYPES: frozenset[str] = frozenset(
+        {
+            "city",
+            "county",
+            "neighborhood",
+            "postal_code",
+            "state",
+        }
+    )
+
+    @classmethod
+    def _parse_market_trends(cls, geo: dict, *, include_boundary: bool = False) -> MarketTrends:
+        """Convert a raw GraphQL `Geo` dict into a `MarketTrends` model."""
+        centroid = geo.get("centroid") if isinstance(geo.get("centroid"), dict) else {}
+        stats = geo.get("geo_statistics") if isinstance(geo.get("geo_statistics"), dict) else {}
+        market = stats.get("housing_market") if isinstance(stats.get("housing_market"), dict) else {}
+        yoy = market.get("year_to_year") if isinstance(market.get("year_to_year"), dict) else {}
+        geo_stat = stats.get("geo_stat") if isinstance(stats.get("geo_stat"), dict) else {}
+        boundary = geo.get("boundary") if include_boundary and isinstance(geo.get("boundary"), dict) else None
+
+        return MarketTrends(
+            slug_id=geo.get("slug_id"),
+            geo_type=geo.get("geo_type"),
+            state_code=geo.get("state_code"),
+            latitude=_to_float(centroid.get("lat")),
+            longitude=_to_float(centroid.get("lon")),
+            median_listing_price=_to_float(market.get("median_listing_price")),
+            median_sold_price=_to_float(market.get("median_sold_price")),
+            median_price_per_sqft=_to_float(market.get("median_price_per_sqft")),
+            median_days_on_market=_to_float(market.get("median_days_on_market")),
+            median_rent_price=_to_float(market.get("median_rent_price")),
+            listing_count=_to_int(market.get("listing_count")),
+            rental_listing_count=_to_int(market.get("rental_listing_count")),
+            median_listing_price_yoy_pct=_to_float(yoy.get("median_listing_price_percent_change")),
+            median_days_on_market_yoy_pct=_to_float(yoy.get("median_days_on_market_percent_change")),
+            elementary_school_rating_avg=_to_float(geo_stat.get("elementary_school_rating_average")),
+            middle_school_rating_avg=_to_float(geo_stat.get("middle_school_rating_average")),
+            high_school_rating_avg=_to_float(geo_stat.get("high_school_rating_average")),
+            boundary=boundary,
+        )
+
+    def _resolve_market_trends_location(self, location: str) -> tuple[str, str] | None:
+        """Resolve a location string to `(geo_type, slug_id)` without mutating `self`."""
+        cleaned = location.strip()
+        if re.fullmatch(r"[0-9]{5}", cleaned):
+            return ("postal_code", cleaned)
+
+        child = copy.copy(self)
+        child.location = cleaned
+        info = child.handle_location()
+        if not isinstance(info, dict):
+            return None
+
+        area_type = info.get("area_type")
+        slug_id = info.get("slug_id")
+        if area_type not in self._MARKET_TRENDS_GEO_TYPES or not slug_id:
+            return None
+        return (area_type, slug_id)
+
+    def get_market_trends(
+        self,
+        location: str | list[str] | None = None,
+        include_boundary: bool = False,
+        return_type: str | None = None,
+    ):
+        """Fetch housing market trends for a single location or a batch of locations."""
+        target_location = self.location if location is None else location
+        target_return_type = self.return_type.value if return_type is None else return_type
+        normalized_return_type = validate_market_trends_args(target_location, target_return_type)
+
+        if isinstance(target_location, list) and not target_location:
+            return _pandas().DataFrame() if normalized_return_type == "pandas" else []
+
+        try:
+            if isinstance(target_location, str):
+                resolved = self._resolve_market_trends_location(target_location)
+                if resolved is None:
+                    warnings.warn(
+                        f"Could not resolve market trends for location {target_location!r}: "
+                        "unsupported or unrecognized geography.",
+                        HomeHarvestWarning,
+                        stacklevel=3,
+                    )
+                    return _pandas().DataFrame() if normalized_return_type == "pandas" else None
+
+                geo_type, slug_id = resolved
+                query = build_market_trends_query(batch=False, include_boundary=include_boundary)
+                response = self._graphql_post(
+                    query,
+                    {"slug_id": slug_id, "geo_type": geo_type},
+                    "GetGeoMarketTrends",
+                )
+                geo = (response.get("data") or {}).get("geo") if isinstance(response, dict) else None
+                if not isinstance(geo, dict):
+                    warnings.warn(
+                        f"No market trends data returned for location {target_location!r} (slug_id={slug_id!r}).",
+                        HomeHarvestWarning,
+                        stacklevel=3,
+                    )
+                    return _pandas().DataFrame() if normalized_return_type == "pandas" else None
+
+                if normalized_return_type == "raw":
+                    return geo
+                model = self._parse_market_trends(geo, include_boundary=include_boundary)
+                if normalized_return_type == "pandas":
+                    return _pandas().DataFrame([model.model_dump()])
+                return model
+
+            # Batch mode: deduplicate inputs & resolved slug_ids sequentially (Pyodide-safe)
+            unique_locations: list[str] = []
+            seen_inputs: set[str] = set()
+            for loc in target_location:
+                cleaned = loc.strip()
+                if cleaned not in seen_inputs:
+                    seen_inputs.add(cleaned)
+                    unique_locations.append(cleaned)
+
+            resolved_slug_ids: list[str] = []
+            seen_slug_ids: set[str] = set()
+            unresolved: list[str] = []
+            for loc in unique_locations:
+                resolved = self._resolve_market_trends_location(loc)
+                if resolved is None:
+                    unresolved.append(loc)
+                    continue
+                _, slug_id = resolved
+                if slug_id not in seen_slug_ids:
+                    seen_slug_ids.add(slug_id)
+                    resolved_slug_ids.append(slug_id)
+
+            if unresolved:
+                skipped = ", ".join(repr(loc) for loc in unresolved)
+                warnings.warn(
+                    f"Skipped unsupported or unresolved location(s) for market trends: {skipped}.",
+                    HomeHarvestWarning,
+                    stacklevel=3,
+                )
+
+            if not resolved_slug_ids:
+                return _pandas().DataFrame() if normalized_return_type == "pandas" else []
+
+            query = build_market_trends_query(batch=True, include_boundary=include_boundary)
+            response = self._graphql_post(
+                query,
+                {"slug_ids": resolved_slug_ids},
+                "GetMarketTrendsBatch",
+            )
+            raw_items = (
+                (response.get("data") or {}).get("get_market_trends_by_slug_ids")
+                if isinstance(response, dict)
+                else None
+            )
+            if not isinstance(raw_items, list):
+                raw_items = []
+
+            by_slug = {item["slug_id"]: item for item in raw_items if isinstance(item, dict) and item.get("slug_id")}
+            matched_raw = [by_slug[sid] for sid in resolved_slug_ids if sid in by_slug]
+
+            if normalized_return_type == "raw":
+                return matched_raw
+            models = [self._parse_market_trends(item, include_boundary=include_boundary) for item in matched_raw]
+            if normalized_return_type == "pandas":
+                return _pandas().DataFrame([m.model_dump() for m in models])
+            return models
+        finally:
+            self.http.close()
+
+    @staticmethod
+    def _empty_aggregate_result(field: str, return_type: str) -> dict:
+        if return_type == "raw":
+            return {"total": 0, "field": field, "aggregation": {}}
+        return {"total": 0, "field": field, "buckets": {}}
+
+    def aggregate_properties(
+        self,
+        field: str = "prop_type",
+        size: int = 20,
+        return_type: str = "summary",
+    ) -> dict:
+        """Execute a server-side faceted count aggregation (`limit: 0`) against `home_search`."""
+        if self.search_endpoint != "home_search":
+            raise ValueError("aggregate_properties() only supports search_endpoint='home_search'.")
+
+        normalized_return_type = validate_aggregate_args(
+            field=field,
+            size=size,
+            return_type=return_type,
+            listing_type=self.listing_type,
+            has_date_filter=self._has_date_filter(),
+            radius=self.radius,
+        )
+
+        try:
+            has_location = isinstance(self.location, str) and bool(self.location.strip())
+            if has_location:
+                location_info = self.handle_location()
+                if not location_info:
+                    return self._empty_aggregate_result(field, normalized_return_type)
+            else:
+                location_info = None
+
+            scope = self._build_home_search_scope(location_info, require_radius_for_address=True)
+            if scope is None:
+                return self._empty_aggregate_result(field, normalized_return_type)
+            _, query_var_decls, scope_criteria, variables = scope
+
+            common_criteria, var_decls, extra_variables = self._build_search_criteria()
+            query_var_decls.extend(var_decls)
+            if extra_variables:
+                variables.update(extra_variables)
+
+            if query_var_decls:
+                var_decl_str = ",\n                    ".join(query_var_decls)
+                header = f"query GetHomeAggregation(\n                    {var_decl_str}\n                )"
+            else:
+                header = "query GetHomeAggregation"
+            query = f"""{header} {{
+                    homeSearch: home_search(
+                        query: {{
+                            {scope_criteria}
+                            {common_criteria}
+                        }}
+                        limit: 0
+                        aggregate: {{ field: {field}, size: {size} }}
+                    ) {{
+                        total
+                        aggregation
+                    }}
+                }}"""
+
+            response_json = self._graphql_post(query, variables, "GetHomeAggregation")
+            home_search = (
+                (response_json.get("data") or {}).get("homeSearch") if isinstance(response_json, dict) else None
+            )
+            if not isinstance(home_search, dict):
+                return self._empty_aggregate_result(field, normalized_return_type)
+
+            total = _to_int(home_search.get("total"))
+            if total is None:
+                total = 0
+
+            raw_agg = home_search.get("aggregation")
+            if not isinstance(raw_agg, dict):
+                raw_agg = {}
+
+            if normalized_return_type == "raw":
+                return {"total": total, "field": field, "aggregation": raw_agg}
+
+            buckets: dict[str, int] = {}
+            for bucket_list in raw_agg.values():
+                if not isinstance(bucket_list, list):
+                    continue
+                for entry in bucket_list:
+                    if not isinstance(entry, dict):
+                        continue
+                    if "key" in entry and "doc_count" in entry:
+                        count = _to_int(entry["doc_count"])
+                        if count is not None:
+                            buckets[str(entry["key"])] = count
+
+            return {"total": total, "field": field, "buckets": buckets}
+        finally:
+            self.http.close()

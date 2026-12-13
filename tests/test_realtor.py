@@ -7,7 +7,14 @@ import pytz
 import pytest
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from homeharvest import scrape_property, Property
+from homeharvest import (
+    scrape_property,
+    get_market_trends,
+    aggregate_properties,
+    Property,
+    ParsedDetails,
+    MarketTrends,
+)
 import pandas as pd
 
 pytestmark = pytest.mark.live
@@ -378,7 +385,6 @@ def test_has_open_house():
         first_with_open_house = properties_with_open_houses[0]
         assert isinstance(first_with_open_house["open_houses"], (list, dict)), \
             "open_houses should be a list or dict when present"
-
 
 
 def test_return_type_consistency():
@@ -1649,7 +1655,6 @@ def test_timezone_handling_date_range():
         assert (pd.to_datetime(properties["pending_date"].dropna()) <= now_utc).all()
 
 
-
 # ---------------------------------------------------------------- 0.9.0
 
 
@@ -1755,3 +1760,132 @@ def test_open_house_columns_in_default_output():
     assert len(result) > 0
     assert result["next_open_house_start"].notna().all()
     assert result["open_houses"].notna().all()
+
+
+def test_live_extensions_details_and_search_fields():
+    results = scrape_property(
+        location="85281",
+        listing_type="sold",
+        limit=5,
+        return_type="pydantic",
+    )
+
+    assert isinstance(results, list) and len(results) > 0
+    assert all(isinstance(prop, Property) for prop in results)
+    assert any(prop.mls_name for prop in results)
+
+    parsed_list = [prop.parsed_details for prop in results if prop.parsed_details is not None]
+    assert len(parsed_list) > 0
+    assert all(isinstance(pd_item, ParsedDetails) for pd_item in parsed_list)
+    assert any(
+        any(getattr(pd_item, field) is not None for field in ParsedDetails.model_fields) for pd_item in parsed_list
+    )
+
+    assert any(prop.description is not None and prop.description.sold_price is not None for prop in results)
+
+
+def test_live_extensions_boundary_and_sold_price():
+    boundary = {
+        "type": "Polygon",
+        "coordinates": [
+            [
+                [-112.10, 33.40],
+                [-111.90, 33.40],
+                [-111.90, 33.55],
+                [-112.10, 33.55],
+                [-112.10, 33.40],
+            ]
+        ],
+    }
+    results = scrape_property(
+        location=None,
+        boundary=boundary,
+        listing_type="sold",
+        sold_price_min=250000,
+        sold_price_max=600000,
+        limit=5,
+        return_type="pydantic",
+    )
+
+    assert isinstance(results, list) and len(results) > 0
+    for prop in results:
+        assert isinstance(prop, Property)
+        sold_price = (prop.description.sold_price if prop.description else None) or prop.last_sold_price
+        assert sold_price is not None
+        assert 250000 <= sold_price <= 600000
+
+
+def test_live_extensions_closings_and_property_search():
+    closings = scrape_property(
+        location="85281",
+        listing_type=None,
+        search_endpoint="closings_search",
+        limit=5,
+        return_type="pydantic",
+    )
+    assert isinstance(closings, list) and len(closings) > 0
+    assert all(isinstance(prop, Property) for prop in closings)
+
+    prop_search = scrape_property(
+        location="85281",
+        listing_type="for_sale",
+        beds_min=3,
+        search_endpoint="property_search",
+        limit=5,
+        return_type="pydantic",
+    )
+    assert isinstance(prop_search, list) and len(prop_search) > 0
+    for prop in prop_search:
+        assert isinstance(prop, Property)
+        if prop.description and prop.description.beds is not None:
+            assert prop.description.beds >= 3
+
+    # Direct single-address lookup without radius via property_search (uses property_id / street line)
+    sample = next(
+        (
+            prop
+            for prop in closings
+            if prop.address and prop.address.full_line and prop.address.city and prop.address.state and prop.address.zip
+        ),
+        None,
+    )
+    assert sample is not None
+    single_addr = f"{sample.address.full_line}, {sample.address.city}, {sample.address.state} {sample.address.zip}"
+    direct = scrape_property(
+        location=single_addr,
+        search_endpoint="property_search",
+        limit=5,
+        return_type="pydantic",
+    )
+    assert isinstance(direct, list) and len(direct) >= 1
+    assert any(prop.property_id == sample.property_id for prop in direct)
+
+
+def test_live_extensions_market_trends():
+    single = get_market_trends("85281", include_boundary=True, return_type="pydantic")
+    assert isinstance(single, MarketTrends)
+    assert single.slug_id == "85281"
+    assert isinstance(single.median_listing_price, float) and single.median_listing_price > 0
+    assert isinstance(single.boundary, dict)
+
+    batch = get_market_trends(["85281", "Phoenix, AZ"], include_boundary=False, return_type="pydantic")
+    assert isinstance(batch, list) and len(batch) == 2
+    assert all(isinstance(item, MarketTrends) for item in batch)
+    assert batch[0].slug_id == "85281"
+    assert "phoenix" in (batch[1].slug_id or "").lower()
+    assert all(item.boundary is None for item in batch)
+
+
+def test_live_extensions_aggregate():
+    summary = aggregate_properties(
+        location="85281",
+        field="prop_type",
+        listing_type="for_sale",
+        return_type="summary",
+    )
+    assert isinstance(summary, dict)
+    assert summary["total"] > 0
+    assert summary["field"] == "prop_type"
+    buckets = summary["buckets"]
+    assert isinstance(buckets, dict) and len(buckets) > 0
+    assert all(isinstance(k, str) and isinstance(v, int) and v > 0 for k, v in buckets.items())

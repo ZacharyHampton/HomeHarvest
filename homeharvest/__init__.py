@@ -5,13 +5,38 @@ from typing import TYPE_CHECKING
 from datetime import datetime, timedelta, date
 from .core.scrapers import ScraperInput
 from .utils import (
-    process_result, properties_to_dataframe, ordered_properties, validate_input, validate_dates, validate_limit,
-    validate_offset, validate_datetime, validate_filters, validate_sort, validate_last_update_filters,
-    convert_to_datetime_string, extract_timedelta_hours, extract_timedelta_days, detect_precision_and_convert,
+    process_result,
+    properties_to_dataframe,
+    ordered_properties,
+    validate_input,
+    validate_dates,
+    validate_limit,
+    validate_offset,
+    validate_datetime,
+    validate_filters,
+    validate_sort,
+    validate_last_update_filters,
+    validate_boundary,
+    validate_location_scoping,
+    validate_search_endpoint,
+    validate_property_types,
+    validate_market_trends_args,
+    validate_aggregate_args,
+    convert_to_datetime_string,
+    extract_timedelta_hours,
+    extract_timedelta_days,
+    detect_precision_and_convert,
     _pandas,
 )
 from .core.scrapers.realtor import RealtorScraper
-from .core.scrapers.models import ListingType, SearchPropertyType, ReturnType, Property
+from .core.scrapers.models import (
+    ListingType,
+    SearchPropertyType,
+    ReturnType,
+    Property,
+    ParsedDetails,
+    MarketTrends,
+)
 from .exceptions import (
     InvalidListingType, InvalidDate, AuthenticationError, RateLimitError, HomeHarvestWarning,
     NetworkError, HTTPStatusError,
@@ -39,8 +64,135 @@ def _to_date_string(value, name: str) -> str | None:
             pass
     raise InvalidDate(f"Invalid {name}: {value!r}. Expected a date, datetime, or 'YYYY-MM-DD' string.")
 
+
+def _convert_listing_type(listing_type: str | list[str] | None) -> ListingType | list[ListingType] | None:
+    """Validate and convert listing_type input to ListingType enum(s) or None."""
+    validate_input(listing_type)
+    if listing_type is None:
+        return None
+    if isinstance(listing_type, list):
+        return [ListingType(lt.upper()) for lt in listing_type]
+    return ListingType(listing_type.upper())
+
+
+def _build_common_scraper_input(
+    *,
+    location: str | None = None,
+    listing_type: str | list[str] | None = None,
+    property_type: list[str] | None = None,
+    boundary: dict | None = None,
+    radius: float | None = None,
+    source_id: str | list[str] | None = None,
+    source_listing_id: str | None = None,
+    beds_min: int | None = None,
+    beds_max: int | None = None,
+    baths_min: float | None = None,
+    baths_max: float | None = None,
+    sqft_min: int | None = None,
+    sqft_max: int | None = None,
+    price_min: int | None = None,
+    price_max: int | None = None,
+    sold_price_min: int | None = None,
+    sold_price_max: int | None = None,
+    lot_sqft_min: int | None = None,
+    lot_sqft_max: int | None = None,
+    year_built_min: int | None = None,
+    year_built_max: int | None = None,
+    garage_min: int | None = None,
+    garage_max: int | None = None,
+    hoa_fee_min: int | None = None,
+    hoa_fee_max: int | None = None,
+    no_hoa_fee: bool | None = None,
+    new_construction: bool | None = None,
+    foreclosure: bool | None = None,
+    short_sale: bool | None = None,
+    tags: list[str] | None = None,
+    exclude_tags: list[str] | None = None,
+    keywords: str | list[str] | None = None,
+    past_days: int | timedelta | None = None,
+    date_from: datetime | date | str | None = None,
+    date_to: datetime | date | str | None = None,
+    proxy: str | None = None,
+    **extra_fields,
+) -> ScraperInput:
+    """Validate shared geo/type/range/date parameters and construct a ScraperInput."""
+    validated_boundary = validate_boundary(boundary)
+    validate_location_scoping(location, validated_boundary, source_listing_id)
+    normalized_location = location if (isinstance(location, str) and location.strip()) else None
+
+    converted_listing_type = _convert_listing_type(listing_type)
+    converted_property_type = validate_property_types(property_type)
+    validate_filters(
+        beds_min,
+        beds_max,
+        baths_min,
+        baths_max,
+        sqft_min,
+        sqft_max,
+        price_min,
+        price_max,
+        lot_sqft_min,
+        lot_sqft_max,
+        year_built_min,
+        year_built_max,
+        sold_price_min,
+        sold_price_max,
+        garage_min,
+        garage_max,
+        hoa_fee_min,
+        hoa_fee_max,
+    )
+
+    converted_date_from, date_from_precision = detect_precision_and_convert(date_from)
+    converted_date_to, date_to_precision = detect_precision_and_convert(date_to)
+    validate_dates(converted_date_from, converted_date_to)
+    converted_past_days = extract_timedelta_days(past_days)
+
+    return ScraperInput(
+        location=normalized_location,
+        listing_type=converted_listing_type,
+        property_type=converted_property_type,
+        boundary=validated_boundary,
+        radius=radius,
+        source_id=source_id,
+        source_listing_id=source_listing_id,
+        beds_min=beds_min,
+        beds_max=beds_max,
+        baths_min=baths_min,
+        baths_max=baths_max,
+        sqft_min=sqft_min,
+        sqft_max=sqft_max,
+        price_min=price_min,
+        price_max=price_max,
+        sold_price_min=sold_price_min,
+        sold_price_max=sold_price_max,
+        lot_sqft_min=lot_sqft_min,
+        lot_sqft_max=lot_sqft_max,
+        year_built_min=year_built_min,
+        year_built_max=year_built_max,
+        garage_min=garage_min,
+        garage_max=garage_max,
+        hoa_fee_min=hoa_fee_min,
+        hoa_fee_max=hoa_fee_max,
+        no_hoa_fee=no_hoa_fee,
+        new_construction=new_construction,
+        foreclosure=foreclosure,
+        short_sale=short_sale,
+        tags=tags,
+        exclude_tags=exclude_tags,
+        keywords=keywords,
+        last_x_days=converted_past_days,
+        date_from=converted_date_from,
+        date_to=converted_date_to,
+        date_from_precision=date_from_precision,
+        date_to_precision=date_to_precision,
+        proxy=proxy,
+        **extra_fields,
+    )
+
+
 def scrape_property(
-    location: str,
+    location: str | None = None,
     listing_type: str | list[str] | None = None,
     return_type: str = "pandas",
     property_type: Optional[List[str]] = None,
@@ -82,12 +234,31 @@ def scrape_property(
     open_house: bool = None,
     open_house_from: datetime | date | str = None,
     open_house_to: datetime | date | str = None,
+    # Geo / identity & expanded HomeSearchCriteria filters
+    boundary: dict | None = None,
+    source_id: str | list[str] | None = None,
+    source_listing_id: str | None = None,
+    exclude_property_ids: list[str] | None = None,
+    sold_price_min: int | None = None,
+    sold_price_max: int | None = None,
+    garage_min: int | None = None,
+    garage_max: int | None = None,
+    hoa_fee_min: int | None = None,
+    hoa_fee_max: int | None = None,
+    no_hoa_fee: bool | None = None,
+    new_construction: bool | None = None,
+    short_sale: bool | None = None,
+    tags: list[str] | None = None,
+    exclude_tags: list[str] | None = None,
+    keywords: str | list[str] | None = None,
+    search_endpoint: str = "home_search",
 ) -> Union[pd.DataFrame, list[dict], list[Property]]:
     """
     Get US property data (for sale, sold, pending, rentals, open houses, agent contacts)
-    for a location.
+    for a location, GeoJSON boundary, or MLS listing ID.
 
-    :param location: Location to search (e.g. "Dallas, TX", "85281", "2530 Al Lipscomb Way")
+    :param location: Location to search (e.g. "Dallas, TX", "85281", "2530 Al Lipscomb Way").
+        Optional when `boundary` or `source_listing_id` is provided; mutually exclusive with `boundary`.
     :param listing_type: Listing Type - can be a string, list of strings, or None.
         Options: for_sale, for_rent, sold, pending, off_market, new_community, other, ready_to_build
         Examples: "for_sale", ["for_sale", "pending"], None (returns all types)
@@ -112,7 +283,8 @@ def scrape_property(
         The precision is automatically detected based on the input format.
         Timezone handling: Naive datetimes are treated as local time and automatically converted to UTC.
         Timezone-aware datetimes are converted to UTC. For best results, use timezone-aware datetimes.
-    :param foreclosure: If set, fetches only foreclosure listings.
+    :param foreclosure: If True, fetch only foreclosure listings; if False, exclude foreclosure listings;
+        if None (default), do not filter on foreclosure status.
     :param extra_property_data: Default False. Set True to add schools, tax history, assessed value,
         price history, original list price, buyer's agent (sold homes), median rent (neighborhood / zip),
         and insurance / property tax rates. Costs one extra request per 20 properties (slower).
@@ -134,7 +306,7 @@ def scrape_property(
     :param price_min, price_max: Filter by listing price
     :param lot_sqft_min, lot_sqft_max: Filter by lot size
     :param year_built_min, year_built_max: Filter by year built
-    :param sort_by: Sort results by field (list_date, sold_date, list_price, sqft, beds, baths, last_update_date)
+    :param sort_by: Sort results by field (list_date, sold_date, list_price, sold_price, sqft, lot_sqft, beds, baths, year_built, last_update_date, open_house_date, price_reduced_date, photo_count, when_indexed, pending_date)
     :param sort_direction: Sort direction (asc, desc)
     :param open_house: If True, only return listings with an upcoming open house (from today on).
     :param open_house_from, open_house_to: Only return listings with an open house in this date window
@@ -142,91 +314,50 @@ def scrape_property(
     :param parallel: Controls pagination strategy. True (default) = fetch pages concurrently (up to 4 at a time).
         False = fetch pages sequentially with early termination checks (useful for rate limiting or narrow time windows).
         Sequential mode will stop paginating as soon as time-based filters indicate no more matches are possible.
+    :param boundary: Optional GeoJSON Polygon, MultiPolygon, or Feature dict (mutually exclusive with `location`).
+    :param source_id: Optional MLS board ID or list of MLS board IDs (e.g. `"MLS1"` or `["MLS1", "MLS2"]`).
+    :param source_listing_id: Optional MLS listing number to look up directly (can be used without `location`).
+    :param exclude_property_ids: Optional list of Realtor.com property IDs to exclude from results.
+    :param sold_price_min, sold_price_max: Filter by sold price range.
+    :param garage_min, garage_max: Filter by garage capacity range.
+    :param hoa_fee_min, hoa_fee_max: Filter by monthly HOA fee range.
+    :param no_hoa_fee: If True, only listings with no HOA fee; if False, only listings with an HOA fee.
+    :param new_construction: If True, only new construction listings; if False, exclude new construction.
+    :param short_sale: If True, only short sale listings; if False, exclude short sales.
+    :param tags: Optional list of tag slugs to require (e.g. `["pool", "garage_2_or_more"]`).
+    :param exclude_tags: Optional list of tag slugs to exclude.
+    :param keywords: Optional keyword string or list of keyword strings to match.
+    :param search_endpoint: GraphQL search endpoint to query ("home_search", "property_search", or "closings_search").
+        Defaults to "home_search".
 
     Note: past_days and past_hours also accept timedelta objects for more Pythonic usage.
     """
-    validate_input(listing_type)
     validate_limit(limit)
     validate_offset(offset, limit)
-    validate_filters(
-        beds_min, beds_max, baths_min, baths_max, sqft_min, sqft_max,
-        price_min, price_max, lot_sqft_min, lot_sqft_max, year_built_min, year_built_max
-    )
     validate_sort(sort_by, sort_direction)
+    validate_search_endpoint(search_endpoint)
     if return_type.lower() == ReturnType.pandas.value:
         _pandas()  #: fail before searching if pandas isn't installed (it's optional under Pyodide)
 
-    # Validate new last_update_date filtering parameters
-    validate_last_update_filters(
-        convert_to_datetime_string(updated_since),
-        extract_timedelta_hours(updated_in_past_hours)
-    )
-
-    # Convert listing_type to appropriate format
-    if listing_type is None:
-        converted_listing_type = None
-    elif isinstance(listing_type, list):
-        converted_listing_type = [ListingType(lt.upper()) for lt in listing_type]
-    else:
-        converted_listing_type = ListingType(listing_type.upper())
-
-    # Convert date_from/date_to with precision detection
-    converted_date_from, date_from_precision = detect_precision_and_convert(date_from)
-    converted_date_to, date_to_precision = detect_precision_and_convert(date_to)
-
-    # Validate converted dates
-    validate_dates(converted_date_from, converted_date_to)
+    converted_updated_since = convert_to_datetime_string(updated_since)
+    converted_updated_in_past_hours = extract_timedelta_hours(updated_in_past_hours)
+    validate_last_update_filters(converted_updated_since, converted_updated_in_past_hours)
 
     converted_open_house_from = _to_date_string(open_house_from, "open_house_from")
     converted_open_house_to = _to_date_string(open_house_to, "open_house_to")
     if converted_open_house_from and converted_open_house_to and converted_open_house_to < converted_open_house_from:
         raise InvalidDate(f"open_house_to ('{open_house_to}') must be after open_house_from ('{open_house_from}').")
 
-    # Convert datetime/timedelta objects to appropriate formats
-    converted_past_days = extract_timedelta_days(past_days)
     converted_past_hours = extract_timedelta_hours(past_hours)
-    converted_updated_since = convert_to_datetime_string(updated_since)
-    converted_updated_in_past_hours = extract_timedelta_hours(updated_in_past_hours)
 
-    # Auto-apply optimal sort for time-based filters (unless user specified different sort)
-    if (converted_updated_since or converted_updated_in_past_hours) and not sort_by:
-        sort_by = "last_update_date"
-        if not sort_direction:
-            sort_direction = "desc"  # Most recent first
-
-    # PENDING listings with date filters: the API can't filter or sort on pending_date,
-    # so results are filtered and sorted (most recent first) client-side
-    elif (converted_listing_type == ListingType.PENDING and
-          (converted_past_days or converted_past_hours or converted_date_from) and
-          not sort_by):
-        sort_by = "pending_date"
-        if not sort_direction:
-            sort_direction = "desc"  # Most recent first
-
-    scraper_input = ScraperInput(
+    scraper_input = _build_common_scraper_input(
         location=location,
-        listing_type=converted_listing_type,
-        return_type=ReturnType(return_type.lower()),
-        property_type=[SearchPropertyType[prop.upper()] for prop in property_type] if property_type else None,
-        proxy=proxy,
+        listing_type=listing_type,
+        property_type=property_type,
+        boundary=boundary,
         radius=radius,
-        mls_only=mls_only,
-        last_x_days=converted_past_days,
-        date_from=converted_date_from,
-        date_to=converted_date_to,
-        date_from_precision=date_from_precision,
-        date_to_precision=date_to_precision,
-        foreclosure=foreclosure,
-        extra_property_data=extra_property_data,
-        exclude_pending=exclude_pending,
-        limit=limit,
-        offset=offset,
-        # New date/time filtering
-        past_hours=converted_past_hours,
-        # New last_update_date filtering
-        updated_since=converted_updated_since,
-        updated_in_past_hours=converted_updated_in_past_hours,
-        # New property filtering
+        source_id=source_id,
+        source_listing_id=source_listing_id,
         beds_min=beds_min,
         beds_max=beds_max,
         baths_min=baths_min,
@@ -235,20 +366,64 @@ def scrape_property(
         sqft_max=sqft_max,
         price_min=price_min,
         price_max=price_max,
+        sold_price_min=sold_price_min,
+        sold_price_max=sold_price_max,
         lot_sqft_min=lot_sqft_min,
         lot_sqft_max=lot_sqft_max,
         year_built_min=year_built_min,
         year_built_max=year_built_max,
-        # New sorting
+        garage_min=garage_min,
+        garage_max=garage_max,
+        hoa_fee_min=hoa_fee_min,
+        hoa_fee_max=hoa_fee_max,
+        no_hoa_fee=no_hoa_fee,
+        new_construction=new_construction,
+        foreclosure=foreclosure,
+        short_sale=short_sale,
+        tags=tags,
+        exclude_tags=exclude_tags,
+        keywords=keywords,
+        past_days=past_days,
+        date_from=date_from,
+        date_to=date_to,
+        proxy=proxy,
+        return_type=ReturnType(return_type.lower()),
+        mls_only=mls_only,
+        extra_property_data=extra_property_data,
+        exclude_pending=exclude_pending,
+        limit=limit,
+        offset=offset,
+        past_hours=converted_past_hours,
+        updated_since=converted_updated_since,
+        updated_in_past_hours=converted_updated_in_past_hours,
         sort_by=sort_by,
         sort_direction=sort_direction,
-        # Pagination control
         parallel=parallel,
-        # Open houses
         open_house=open_house,
         open_house_from=converted_open_house_from,
         open_house_to=converted_open_house_to,
+        exclude_property_ids=exclude_property_ids,
+        search_endpoint=search_endpoint,
     )
+
+    # Auto-apply optimal sort for time-based filters (unless user specified different sort)
+    if (converted_updated_since or converted_updated_in_past_hours) and not sort_by:
+        scraper_input.sort_by = "last_update_date"
+        if not sort_direction:
+            scraper_input.sort_direction = "desc"  # Most recent first
+
+    # PENDING listings with date filters: the API can't filter or sort on pending_date,
+    # so results are filtered and sorted (most recent first) client-side
+    elif (
+        scraper_input.listing_type == ListingType.PENDING
+        and (scraper_input.last_x_days or converted_past_hours or scraper_input.date_from)
+        and not sort_by
+    ):
+        scraper_input.sort_by = "pending_date"
+        if not sort_direction:
+            scraper_input.sort_direction = "desc"  # Most recent first
+
+    validate_search_endpoint(search_endpoint, scraper_input)
 
     site = RealtorScraper(scraper_input)
     results = site.search()
@@ -266,3 +441,160 @@ def scrape_property(
         warnings.simplefilter("ignore", category=FutureWarning)
 
         return properties_df.replace({"None": pd.NA, None: pd.NA, "": pd.NA})
+
+
+def get_market_trends(
+    location: str | list[str],
+    include_boundary: bool = False,
+    proxy: str | None = None,
+    return_type: str = "pydantic",
+) -> MarketTrends | None | list[MarketTrends] | dict | list[dict] | pd.DataFrame:
+    """
+    Get housing market trends (median prices, days on market, YoY changes, school ratings,
+    and optional GeoJSON boundary) for a single geography or a batch of geographies.
+
+    :param location: Single location string (e.g. "75214", "Dallas, TX") or list of location strings.
+    :param include_boundary: If True, also fetch GeoJSON boundary polygons (omitted by default).
+    :param proxy: Optional proxy URL for requests.
+    :param return_type: Return type ("pydantic", "raw", or "pandas").
+    """
+    normalized_return_type = validate_market_trends_args(location, return_type)
+    if isinstance(location, list) and not location:
+        return _pandas().DataFrame() if normalized_return_type == "pandas" else []
+
+    scraper = RealtorScraper(
+        ScraperInput(
+            location=location if isinstance(location, str) else None,
+            proxy=proxy,
+            return_type=ReturnType(normalized_return_type),
+        )
+    )
+    try:
+        return scraper.get_market_trends(
+            location=location,
+            include_boundary=include_boundary,
+            return_type=normalized_return_type,
+        )
+    finally:
+        scraper.http.close()
+
+
+def aggregate_properties(
+    location: str | None = None,
+    field: str = "prop_type",
+    size: int = 20,
+    listing_type: str | list[str] | None = "for_sale",
+    property_type: list[str] | None = None,
+    boundary: dict | None = None,
+    radius: float | None = None,
+    beds_min: int | None = None,
+    beds_max: int | None = None,
+    baths_min: float | None = None,
+    baths_max: float | None = None,
+    sqft_min: int | None = None,
+    sqft_max: int | None = None,
+    price_min: int | None = None,
+    price_max: int | None = None,
+    sold_price_min: int | None = None,
+    sold_price_max: int | None = None,
+    lot_sqft_min: int | None = None,
+    lot_sqft_max: int | None = None,
+    year_built_min: int | None = None,
+    year_built_max: int | None = None,
+    garage_min: int | None = None,
+    garage_max: int | None = None,
+    hoa_fee_min: int | None = None,
+    hoa_fee_max: int | None = None,
+    no_hoa_fee: bool | None = None,
+    new_construction: bool | None = None,
+    foreclosure: bool | None = None,
+    short_sale: bool | None = None,
+    tags: list[str] | None = None,
+    exclude_tags: list[str] | None = None,
+    keywords: str | list[str] | None = None,
+    source_id: str | list[str] | None = None,
+    past_days: int | timedelta | None = None,
+    date_from: datetime | date | str | None = None,
+    date_to: datetime | date | str | None = None,
+    proxy: str | None = None,
+    return_type: str = "summary",
+) -> dict:
+    """
+    Get server-side faceted property counts (`limit: 0`) without fetching individual listings.
+
+    :param location: Location to aggregate (e.g. "Dallas, TX", "75214", or address with radius).
+        Omit when `boundary` is provided.
+    :param field: GraphQL `SearchAPIAggregateField` enum name (default `"prop_type"`).
+    :param size: Maximum number of facet buckets to return (>= 1, default 20).
+    :param listing_type: Listing type string, list of strings, or None (default `"for_sale"`).
+    :param property_type: Optional list of property type strings.
+    :param boundary: Optional GeoJSON Polygon, MultiPolygon, or Feature dict (mutually exclusive with `location`).
+    :param radius: Search radius in miles (required when aggregating a single street address).
+    :param past_days: Optional lookback window in days (or timedelta); requires a single non-pending
+        date-capable `listing_type` (`"for_sale"`, `"for_rent"`, or `"sold"`).
+    :param date_from, date_to: Optional ISO date/datetime bounds (server-side aggregation applies
+        day-level granularity only, without client-side hour post-filtering).
+    :param return_type: `"summary"` (returns `{"total", "field", "buckets"}`) or `"raw"`
+        (returns `{"total", "field", "aggregation"}`).
+    """
+    scraper_input = _build_common_scraper_input(
+        location=location,
+        listing_type=listing_type,
+        property_type=property_type,
+        boundary=boundary,
+        radius=radius,
+        source_id=source_id,
+        beds_min=beds_min,
+        beds_max=beds_max,
+        baths_min=baths_min,
+        baths_max=baths_max,
+        sqft_min=sqft_min,
+        sqft_max=sqft_max,
+        price_min=price_min,
+        price_max=price_max,
+        sold_price_min=sold_price_min,
+        sold_price_max=sold_price_max,
+        lot_sqft_min=lot_sqft_min,
+        lot_sqft_max=lot_sqft_max,
+        year_built_min=year_built_min,
+        year_built_max=year_built_max,
+        garage_min=garage_min,
+        garage_max=garage_max,
+        hoa_fee_min=hoa_fee_min,
+        hoa_fee_max=hoa_fee_max,
+        no_hoa_fee=no_hoa_fee,
+        new_construction=new_construction,
+        foreclosure=foreclosure,
+        short_sale=short_sale,
+        tags=tags,
+        exclude_tags=exclude_tags,
+        keywords=keywords,
+        past_days=past_days,
+        date_from=date_from,
+        date_to=date_to,
+        proxy=proxy,
+        extra_property_data=False,
+        return_type=ReturnType.raw,
+    )
+
+    has_date_filter = any(
+        v is not None for v in (scraper_input.last_x_days, scraper_input.date_from, scraper_input.date_to)
+    )
+    normalized_return_type = validate_aggregate_args(
+        field=field,
+        size=size,
+        return_type=return_type,
+        listing_type=scraper_input.listing_type,
+        has_date_filter=has_date_filter,
+        radius=radius,
+    )
+
+    scraper = RealtorScraper(scraper_input)
+    try:
+        return scraper.aggregate_properties(
+            field=field,
+            size=size,
+            return_type=normalized_return_type,
+        )
+    finally:
+        scraper.http.close()

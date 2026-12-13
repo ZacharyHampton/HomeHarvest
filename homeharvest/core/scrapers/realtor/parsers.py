@@ -4,9 +4,162 @@ Parsers for realtor.com data processing
 
 from __future__ import annotations
 
+import math
 from datetime import datetime
-from typing import Optional
-from ..models import Address, Description, PropertyType
+from typing import Any, Callable, Optional
+from ..models import Address, Description, ParsedDetails, PropertyType
+
+
+def _to_int(value) -> int | None:
+    """Coerce an API numeric/currency value (int, float, or string) to int, keeping None."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        cleaned = value.strip().replace("$", "").replace(",", "")
+        if not cleaned:
+            return None
+        value = cleaned
+    try:
+        return int(round(float(value)))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _to_float(value) -> float | None:
+    """Coerce a numeric or numeric-string value (e.g. '2.5' or '2.5+') to float."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        value = value.strip().rstrip("+").strip()
+        if not value:
+            return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _parse_datetime(value: str | datetime | None) -> datetime | None:
+    """Parse an ISO date / datetime string from the API into a naive datetime."""
+    if isinstance(value, datetime):
+        return value.replace(tzinfo=None)
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).replace(tzinfo=None)
+    except (ValueError, AttributeError):
+        try:
+            return datetime.strptime(text[:10], "%Y-%m-%d")
+        except (ValueError, TypeError):
+            return None
+
+
+_BOOL_VALUES = {
+    "yes": True,
+    "true": True,
+    "y": True,
+    "1": True,
+    "no": False,
+    "false": False,
+    "n": False,
+    "0": False,
+}
+
+
+def _parse_bool(value: str) -> bool | None:
+    """Parse an MLS boolean string into bool, or None if unrecognized."""
+    if not isinstance(value, str):
+        return None
+    return _BOOL_VALUES.get(value.strip().lower())
+
+
+def _parse_str(value: str) -> str | None:
+    """Strip a string value and return None if empty."""
+    cleaned = value.strip()
+    return cleaned or None
+
+
+_DETAILS_FIELD_MAP: dict[str, tuple[str, Callable[[str], Any]]] = {
+    "annual tax amount": ("annual_tax_amount", _to_int),
+    "tax annual amount": ("annual_tax_amount", _to_int),
+    "tax year": ("tax_year", _to_int),
+    "parcel number": ("parcel_number", _parse_str),
+    "tax parcel letter": ("parcel_number", _parse_str),
+    "apn": ("parcel_number", _parse_str),
+    "purchase contract date": ("purchase_contract_date", _parse_datetime),
+    "original list price": ("original_list_price", _to_int),
+    "days on market": ("mls_days_on_market", _to_int),
+    "dom": ("mls_days_on_market", _to_int),
+    "cumulative days on market": ("cumulative_days_on_market", _to_int),
+    "cdom": ("cumulative_days_on_market", _to_int),
+    "architectural style": ("architectural_style", _parse_str),
+    "construction materials": ("construction_materials", _parse_str),
+    "roof": ("roof", _parse_str),
+    "roofing": ("roof", _parse_str),
+    "foundation details": ("foundation", _parse_str),
+    "foundation": ("foundation", _parse_str),
+    "heating features": ("heating", _parse_str),
+    "heating": ("heating", _parse_str),
+    "cooling features": ("cooling", _parse_str),
+    "cooling": ("cooling", _parse_str),
+    "flooring": ("flooring", _parse_str),
+    "number of fireplaces": ("fireplaces", _to_int),
+    "fireplaces": ("fireplaces", _to_int),
+    "building area source": ("building_area_source", _parse_str),
+    "lot size source": ("lot_size_source", _parse_str),
+    "property condition": ("property_condition", _parse_str),
+    "property subtype": ("property_subtype", _parse_str),
+    "water source": ("water_source", _parse_str),
+    "sewer": ("sewer", _parse_str),
+    "view": ("view", _parse_str),
+    "subdivision": ("subdivision", _parse_str),
+    "source neighborhood": ("subdivision", _parse_str),
+    "land lease": ("land_lease", _parse_bool),
+    "elementary school": ("elementary_school", _parse_str),
+    "middle school": ("middle_school", _parse_str),
+    "high school": ("high_school", _parse_str),
+}
+
+
+def parse_details(details: list[dict] | None) -> ParsedDetails | None:
+    """Extract structured MLS fields from `details[].text[]` key-value entries."""
+    if not details or not isinstance(details, list):
+        return None
+
+    extracted: dict[str, Any] = {}
+    for section in details:
+        if not isinstance(section, dict):
+            continue
+        lines = section.get("text")
+        if not isinstance(lines, list):
+            continue
+        for entry in lines:
+            if not isinstance(entry, str) or ":" not in entry:
+                continue
+            raw_key, raw_val = entry.split(":", 1)
+            key = " ".join(raw_key.lower().split())
+            val = raw_val.strip()
+            if not key or not val:
+                continue
+            mapping = _DETAILS_FIELD_MAP.get(key)
+            if mapping is None:
+                continue
+            field_name, converter = mapping
+            if field_name in extracted:
+                continue
+            parsed_val = converter(val)
+            if parsed_val is not None:
+                extracted[field_name] = parsed_val
+
+    if not extracted:
+        return None
+    return ParsedDetails(**extracted)
 
 
 def parse_open_houses(open_houses_data: list[dict] | None) -> list[dict] | None:
@@ -188,19 +341,20 @@ def parse_address(result: dict, search_type: str) -> Address:
                 address.get("street_direction"),
                 address.get("street_name"),
                 address.get("street_suffix"),
+                address.get("street_post_direction"),
             ]
-            if part is not None
+            if part
         ).strip(),
         unit=address["unit"],
         city=address["city"],
         state=address["state_code"],
         zip=address["postal_code"],
-        
         # Additional address fields
         street_direction=address.get("street_direction"),
         street_number=address.get("street_number"),
         street_name=address.get("street_name"),
         street_suffix=address.get("street_suffix"),
+        street_post_direction=address.get("street_post_direction"),
     )
 
 
@@ -231,21 +385,23 @@ def parse_description(result: dict) -> Description | None:
         beds=description_data.get("beds"),
         baths_full=description_data.get("baths_full"),
         baths_half=description_data.get("baths_half"),
+        baths_3qtr=_to_int(description_data.get("baths_3qtr")),
         sqft=description_data.get("sqft"),
         lot_sqft=description_data.get("lot_sqft"),
-        sold_price=(
+        sold_price=_to_int(
             result.get("last_sold_price") or description_data.get("sold_price")
-            if result.get("last_sold_date") or result["list_price"] != description_data.get("sold_price")
+            if result.get("last_sold_date") or result.get("list_price") != description_data.get("sold_price")
             else None
         ),  #: has a sold date or list and sold price are different
         year_built=description_data.get("year_built"),
         garage=description_data.get("garage"),
         stories=description_data.get("stories"),
         text=description_data.get("text"),
-        
         # Additional description fields
         name=description_data.get("name"),
         type=description_data.get("type"),
+        sub_type=description_data.get("sub_type"),
+        styles=description_data.get("styles"),
     )
 
 
