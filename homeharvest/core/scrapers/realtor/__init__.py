@@ -276,6 +276,7 @@ class RealtorScraper(Scraper):
             "centroid": geo.get("centroid"),
             "neighborhood": geo.get("neighborhood"),
             "slug_id": geo.get("slug_id"),
+            "line": geo.get("line"),
         }
 
         if geo.get("area_type") == "address":
@@ -520,10 +521,41 @@ class RealtorScraper(Scraper):
                 parts.append(f"state_code: {json.dumps(str(location_info['state_code']))}")
             return f"neighborhoods: [{{ {', '.join(parts)} }}]"
 
-        address = location_info.get("text")
-        if not address:
-            raise ValueError("Resolved address location is missing 'text'.")
-        return f"address: {json.dumps(str(address))}"
+        if self.search_endpoint == "property_search":
+            raw_mpr_id = location_info.get("mpr_id")
+            mpr_id = str(raw_mpr_id).strip() if raw_mpr_id is not None else ""
+            if mpr_id:
+                return f"property_id: [{json.dumps(mpr_id)}]"
+
+        raw_line = location_info.get("line")
+        line = str(raw_line).strip() if raw_line is not None else ""
+        if not line:
+            # Fallback heuristic when a response or test mock omits geo.line
+            raw_text = location_info.get("text")
+            line = str(raw_text).split(",")[0].strip() if raw_text is not None else ""
+        if not line:
+            raise ValueError("Resolved address location is missing street 'line' or 'text'.")
+
+        postal_code = location_info.get("postal_code")
+        postal_str = str(postal_code).strip() if postal_code is not None else ""
+        if postal_str:
+            return f"address: {json.dumps(line)}\npostal_code: {json.dumps(postal_str)}"
+
+        city = location_info.get("city")
+        state_code = location_info.get("state_code")
+        city_str = str(city).strip() if city is not None else ""
+        state_str = str(state_code).strip() if state_code is not None else ""
+        if city_str and state_str:
+            return (
+                f"address: {json.dumps(line)}\n"
+                f"city: {json.dumps(city_str)}\n"
+                f"state_code: {json.dumps(state_str)}"
+            )
+
+        raise ValueError(
+            "Resolved address location requires 'postal_code' or both 'city' and 'state_code' "
+            f"for search_endpoint={self.search_endpoint!r}."
+        )
 
     def _normalize_listing_types(self) -> list[ListingType]:
         """Return deduplicated list of ListingType values for query criteria construction."""

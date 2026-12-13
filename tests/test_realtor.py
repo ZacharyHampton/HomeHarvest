@@ -1840,6 +1840,26 @@ def test_live_extensions_closings_and_property_search():
         if prop.description and prop.description.beds is not None:
             assert prop.description.beds >= 3
 
+    # Direct single-address lookup without radius via property_search (uses property_id / street line)
+    sample = next(
+        (
+            prop
+            for prop in closings
+            if prop.address and prop.address.full_line and prop.address.city and prop.address.state and prop.address.zip
+        ),
+        None,
+    )
+    assert sample is not None
+    single_addr = f"{sample.address.full_line}, {sample.address.city}, {sample.address.state} {sample.address.zip}"
+    direct = scrape_property(
+        location=single_addr,
+        search_endpoint="property_search",
+        limit=5,
+        return_type="pydantic",
+    )
+    assert isinstance(direct, list) and len(direct) >= 1
+    assert any(prop.property_id == sample.property_id for prop in direct)
+
 
 def test_live_extensions_market_trends():
     single = get_market_trends("85281", include_boundary=True, return_type="pydantic")

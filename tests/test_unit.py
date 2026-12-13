@@ -2131,6 +2131,34 @@ def test_handle_location_returns_slug_id_and_neighborhood():
     assert loc["centroid"] == {"lat": 30.25, "lon": -97.75}
     assert loc["neighborhood"] == "South Congress"
     assert loc["slug_id"] == "South-Congress_Austin_TX"
+    assert loc["line"] is None
+
+    addr_scraper = RealtorScraper(ScraperInput(location="123 Main St, Dallas, TX 75201", return_type=ReturnType.raw))
+    addr_scraper._graphql_post = lambda query, variables, op: {
+        "data": {
+            "search_suggestions": {
+                "geo_results": [
+                    {
+                        "type": "address",
+                        "text": "123 Main St, Dallas, TX 75201",
+                        "geo": {
+                            "area_type": "address",
+                            "line": "123 Main St",
+                            "city": "Dallas",
+                            "state_code": "TX",
+                            "postal_code": "75201",
+                            "mpr_id": "999000",
+                            "centroid": {"lat": 32.7767, "lon": -96.7970},
+                        },
+                    }
+                ]
+            }
+        }
+    }
+    addr_loc = addr_scraper.handle_location()
+    assert addr_loc["line"] == "123 Main St"
+    assert addr_loc["postal_code"] == "75201"
+    assert addr_loc["mpr_id"] == "999000"
 
 
 def test_closings_search_and_property_search_queries_omit_bucket_and_decompose_location(monkeypatch):
@@ -2202,9 +2230,13 @@ def test_closings_search_and_property_search_queries_omit_bucket_and_decompose_l
     assert "bucket:" not in city_calls[0][0]
     assert "search_location" not in city_calls[0][0]
 
-    # 3. closings_search with address skips handle_home() and decomposes address
+    # 3. closings_search with address skips handle_home() and decomposes street line + postal_code
     addr_loc = {
         "text": "123 Main St, Dallas, TX 75201",
+        "line": "123 Main St",
+        "city": "Dallas",
+        "state_code": "TX",
+        "postal_code": "75201",
         "area_type": "address",
         "mpr_id": "999000",
         "centroid": {"lat": 32.7767, "lon": -96.7970},
@@ -2219,7 +2251,10 @@ def test_closings_search_and_property_search_queries_omit_bucket_and_decompose_l
     )[1]
     assert len(addr_scraper.search()) == 1
     assert "homeSearch: closings_search(" in addr_calls[0][0]
-    assert 'address: "123 Main St, Dallas, TX 75201"' in addr_calls[0][0]
+    assert 'address: "123 Main St"' in addr_calls[0][0]
+    assert 'postal_code: "75201"' in addr_calls[0][0]
+    assert 'address: "123 Main St, Dallas, TX 75201"' not in addr_calls[0][0]
+    assert "city:" not in addr_calls[0][0]
     assert "bucket:" not in addr_calls[0][0]
     assert "search_location" not in addr_calls[0][0]
     assert "status:" not in addr_calls[0][0]
@@ -2314,7 +2349,7 @@ def test_closings_search_and_property_search_queries_omit_bucket_and_decompose_l
     assert "bucket:" not in rad_calls[0][0]
     assert "search_location" not in rad_calls[0][0]
 
-    # 8. property_search with address (no radius) skips handle_home()
+    # 8. property_search with address (no radius) skips handle_home() and uses property_id when mpr_id is present
     paddr_scraper = make_scraper(location=addr_loc["text"], search_endpoint="property_search")
     paddr_scraper.handle_location = lambda: addr_loc
     paddr_scraper.handle_home = lambda pid: (_ for _ in ()).throw(AssertionError("should skip handle_home"))
@@ -2324,7 +2359,8 @@ def test_closings_search_and_property_search_queries_omit_bucket_and_decompose_l
         {"data": {"homeSearch": {"total": 0, "count": 0, "results": []}}},
     )[1]
     paddr_scraper.search()
-    assert 'address: "123 Main St, Dallas, TX 75201"' in paddr_calls[0][0]
+    assert 'property_id: ["999000"]' in paddr_calls[0][0]
+    assert "address:" not in paddr_calls[0][0]
     assert "bucket:" not in paddr_calls[0][0]
 
     # 9. property_search with boundary + location=None end-to-end via scrape_property
@@ -3424,3 +3460,76 @@ def test_parallel_pagination_endpoints_has_date_filter_and_hardening(monkeypatch
 
     scrape_property(location="Dallas, TX", listing_type="for_sale", foreclosure=False, return_type="raw")
     assert "foreclosure: false" in emitted[-1][0]
+
+
+def test_decompose_location_address_cases_and_errors():
+    # property_search with mpr_id -> property_id only (JSON-escaped)
+    p_scraper = make_scraper(location="123 Main St, Dallas, TX 75201", search_endpoint="property_search")
+    assert (
+        p_scraper._decompose_location_for_endpoint(
+            {
+                "area_type": "address",
+                "text": "123 Main St, Dallas, TX 75201",
+                "line": "123 Main St",
+                "postal_code": "75201",
+                "city": "Dallas",
+                "state_code": "TX",
+                "mpr_id": "999000",
+            }
+        )
+        == 'property_id: ["999000"]'
+    )
+
+    # property_search without mpr_id -> street line + postal_code (preferred over city/state)
+    assert (
+        p_scraper._decompose_location_for_endpoint(
+            {
+                "area_type": "address",
+                "text": '123 "Oak" St #4B, Dallas, TX 75201',
+                "line": '123 "Oak" St #4B',
+                "postal_code": "75201",
+                "city": "Dallas",
+                "state_code": "TX",
+            }
+        )
+        == 'address: "123 \\"Oak\\" St #4B"\npostal_code: "75201"'
+    )
+
+    # closings_search without postal_code -> street line + city + state_code
+    c_scraper = make_scraper(location="123 Main St, Dallas, TX", search_endpoint="closings_search")
+    assert (
+        c_scraper._decompose_location_for_endpoint(
+            {
+                "area_type": "address",
+                "text": "123 Main St, Dallas, TX",
+                "line": "123 Main St",
+                "city": "Dallas",
+                "state_code": "TX",
+            }
+        )
+        == 'address: "123 Main St"\ncity: "Dallas"\nstate_code: "TX"'
+    )
+
+    # closings_search without line -> fallback heuristic extracts street line before first comma
+    assert (
+        c_scraper._decompose_location_for_endpoint(
+            {
+                "area_type": "address",
+                "text": "123 Main St, Dallas, TX 75201",
+                "postal_code": "75201",
+            }
+        )
+        == 'address: "123 Main St"\npostal_code: "75201"'
+    )
+
+    # Missing usable street line or missing both postal_code and city+state_code -> ValueError
+    for bad_info in (
+        {"area_type": "address", "text": "123 Main St, Dallas, TX"},
+        {"area_type": "address", "text": "123 Main St, Dallas", "city": "Dallas"},
+        {"area_type": "address", "text": "", "postal_code": "75201"},
+        {"area_type": "address", "line": "   ", "text": "   ", "postal_code": "75201"},
+    ):
+        with pytest.raises(ValueError):
+            c_scraper._decompose_location_for_endpoint(bad_info)
+        with pytest.raises(ValueError):
+            p_scraper._decompose_location_for_endpoint(bad_info)
