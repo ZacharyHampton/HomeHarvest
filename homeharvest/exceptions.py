@@ -12,3 +12,7 @@ class AuthenticationError(Exception):
         super().__init__(*args)
 
         self.response = response
+
+
+class PropertyLookupError(Exception):
+    """Raised when a single-property lookup fails, as opposed to the property not existing."""
