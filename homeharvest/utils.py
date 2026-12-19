@@ -1,9 +1,23 @@
 from __future__ import annotations
-import pandas as pd
 import warnings
+from typing import TYPE_CHECKING
 from datetime import datetime
 from .core.scrapers.models import Property, ListingType, Advertisers
 from .exceptions import InvalidListingType, InvalidDate
+
+if TYPE_CHECKING:
+    import pandas as pd
+
+
+def _pandas():
+    """pandas, imported on first use: only return_type="pandas" needs it (it's optional under Pyodide)."""
+    try:
+        import pandas
+    except ImportError as exc:  # pragma: no cover - pandas is a dependency on CPython
+        raise ImportError(
+            'return_type="pandas" needs pandas: pip install pandas, or use return_type="pydantic" or "raw".'
+        ) from exc
+    return pandas
 
 ordered_properties = [
     "property_url",
@@ -32,6 +46,11 @@ ordered_properties = [
     "list_price",
     "list_price_min",
     "list_price_max",
+    "previous_list_price",
+    "original_list_price",
+    "last_price_change_amount",
+    "last_price_change_date",
+    "price_reduced_amount",
     "list_date",
     "pending_date",
     "sold_price",
@@ -52,8 +71,13 @@ ordered_properties = [
     "neighborhoods",
     "county",
     "fips_code",
+    "neighborhood_median_rent",
+    "zip_median_rent",
     "stories",
     "hoa_fee",
+    "insurance_rate",
+    "property_tax_rate",
+    "monthly_home_insurance",
     "parking_garage",
     "agent_id",
     "agent_name",
@@ -70,13 +94,65 @@ ordered_properties = [
     "office_name",
     "office_email",
     "office_phones",
+    "buyer_agent_id",
+    "buyer_agent_name",
+    "buyer_agent_email",
+    "buyer_agent_phones",
+    "buyer_agent_mls_set",
+    "buyer_agent_nrds_id",
+    "buyer_broker_name",
+    "buyer_office_name",
     "nearby_schools",
+    "next_open_house_start",
+    "next_open_house_end",
+    "open_houses",
     "primary_photo",
     "alt_photos"
 ]
 
 
 def process_result(result: Property) -> pd.DataFrame:
+    """One property as a one-row DataFrame with the ordered_properties columns."""
+    pd = _pandas()
+    properties_df = pd.DataFrame([process_result_row(result)])
+    properties_df = properties_df.reindex(columns=ordered_properties)
+
+    return properties_df[ordered_properties]
+
+
+def properties_to_dataframe(results: list[Property]) -> pd.DataFrame:
+    """All properties as one DataFrame: the same values and dtypes as concatenating one
+    process_result() frame per property (what HomeHarvest did up to 0.9.0), much faster.
+
+    pandas picks a concatenated column's dtype from the dtype each one-row frame inferred
+    (e.g. ints with a None become object, floats with a None stay float64). That depends
+    only on the kinds of values, so each column is built from one small frame per value kind.
+    """
+    pd = _pandas()
+    if not results:
+        return pd.DataFrame()
+
+    rows = [process_result_row(result) for result in results]
+    columns = {}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", category=FutureWarning)
+        for column in ordered_properties:
+            groups: dict = {}
+            for index, row in enumerate(rows):
+                value = row.get(column)
+                kind = "nan" if isinstance(value, float) and value != value else type(value)
+                groups.setdefault(kind, []).append(index)
+            parts = [
+                pd.DataFrame({column: [rows[i].get(column) for i in indexes]}, index=indexes)
+                for indexes in groups.values()
+            ]
+            columns[column] = (pd.concat(parts) if len(parts) > 1 else parts[0]).sort_index()[column]
+
+    return pd.DataFrame(columns, columns=ordered_properties).reset_index(drop=True)
+
+
+def process_result_row(result: Property) -> dict:
+    """One property as a dict of output column -> value (before the DataFrame is built)."""
     prop_data = {prop: None for prop in ordered_properties}
     prop_data.update(result.model_dump())
 
@@ -119,15 +195,48 @@ def process_result(result: Property) -> pd.DataFrame:
             prop_data["office_phones"] = office_data.get("phones")
             prop_data["office_mls_set"] = office_data.get("mls_set")
 
+        if advertiser_data.get("buyer_agent"):
+            buyer_data = advertiser_data["buyer_agent"]
+            prop_data["buyer_agent_id"] = buyer_data.get("uuid")
+            prop_data["buyer_agent_name"] = buyer_data.get("name")
+            prop_data["buyer_agent_email"] = buyer_data.get("email")
+            prop_data["buyer_agent_phones"] = buyer_data.get("phones")
+            prop_data["buyer_agent_mls_set"] = buyer_data.get("mls_set")
+            prop_data["buyer_agent_nrds_id"] = buyer_data.get("nrds_id")
+
+        if advertiser_data.get("buyer_broker"):
+            prop_data["buyer_broker_name"] = advertiser_data["buyer_broker"].get("name")
+
+        if advertiser_data.get("buyer_office"):
+            prop_data["buyer_office_name"] = advertiser_data["buyer_office"].get("name")
+
     prop_data["price_per_sqft"] = prop_data["prc_sqft"]
     prop_data["nearby_schools"] = filter(None, prop_data["nearby_schools"]) if prop_data["nearby_schools"] else None
     prop_data["nearby_schools"] = ", ".join(set(prop_data["nearby_schools"])) if prop_data["nearby_schools"] else None
     
     # Convert datetime objects to strings for CSV (preserve full datetime including time)
-    for date_field in ["list_date", "pending_date", "last_sold_date", "last_status_change_date"]:
+    for date_field in ["list_date", "pending_date", "last_sold_date", "last_status_change_date", "last_price_change_date"]:
         if prop_data.get(date_field):
             prop_data[date_field] = prop_data[date_field].strftime("%Y-%m-%d %H:%M:%S") if hasattr(prop_data[date_field], 'strftime') else prop_data[date_field]
     
+    # Open houses: the next one as two columns, and all of them as one readable string
+    open_houses = sorted(
+        (o for o in (getattr(result, "open_houses", None) or []) if getattr(o, "start_date", None)),
+        key=lambda o: o.start_date,
+    )
+    if open_houses:
+        first = open_houses[0]
+        prop_data["next_open_house_start"] = first.start_date.strftime("%Y-%m-%d %H:%M:%S")
+        prop_data["next_open_house_end"] = first.end_date.strftime("%Y-%m-%d %H:%M:%S") if first.end_date else None
+        prop_data["open_houses"] = "; ".join(
+            f"{o.start_date:%Y-%m-%d %H:%M}"
+            + (f"-{o.end_date:%H:%M}" if o.end_date else "")
+            + (f" {o.time_zone}" if o.time_zone else "")
+            for o in open_houses
+        )
+    else:
+        prop_data["next_open_house_start"] = prop_data["next_open_house_end"] = prop_data["open_houses"] = None
+
     # Convert HttpUrl objects to strings for CSV
     if prop_data.get("property_url"):
         prop_data["property_url"] = str(prop_data["property_url"])
@@ -152,10 +261,7 @@ def process_result(result: Property) -> pd.DataFrame:
         prop_data["stories"] = description.stories
         prop_data["text"] = description.text
 
-    properties_df = pd.DataFrame([prop_data])
-    properties_df = properties_df.reindex(columns=ordered_properties)
-
-    return properties_df[ordered_properties]
+    return {column: prop_data.get(column) for column in ordered_properties}
 
 
 def validate_input(listing_type: str | list[str] | None) -> None:

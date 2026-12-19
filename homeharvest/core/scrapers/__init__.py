@@ -1,94 +1,14 @@
 from __future__ import annotations
 from typing import Union
-import random
-from urllib.parse import urlparse
 
-# Try to use curl_cffi for TLS fingerprinting (anti-bot measures)
-import logging
-logger = logging.getLogger(__name__)
-
-# List of impersonation profiles to rotate through for diversity
-# This prevents all requests from having the same TLS fingerprint
-IMPERSONATE_PROFILES = [
-    "chrome120",      # Latest Chrome - most common in real traffic
-    "chrome116",      # Stable Chrome - widely used
-    "chrome110",      # Older Chrome - less common in bots
-    "safari15_3",     # Safari - different fingerprint
-    "safari15_5",     # Newer Safari
-    "edge99",         # Edge - fallback option
-    "edge101",        # Newer Edge
-]
-
-DEFAULT_REQUEST_TIMEOUT = 30
-
-
-def sanitize_proxy_for_log(proxy: str | None) -> str:
-    """Return host:port only. Never include user:pass or the full proxy URL."""
-    if not proxy:
-        return "none"
-    try:
-        parsed = urlparse(proxy if "://" in proxy else f"http://{proxy}")
-        host = parsed.hostname or "unknown"
-        port = parsed.port
-        return f"{host}:{port}" if port else host
-    except Exception:
-        return "redacted"
-
-
-def get_random_impersonate() -> str:
-    """
-    Get a random impersonation profile for diversity.
-    This helps avoid detection by using different TLS fingerprints.
-    """
-    return random.choice(IMPERSONATE_PROFILES)
-
-try:
-    from curl_cffi import requests
-    # curl_cffi.requests is compatible with requests API, but adapters come from standard requests
-    from requests.adapters import HTTPAdapter
-    USE_CURL_CFFI = True
-    # Use chrome120 as default - less flagged than edge99, more common in real traffic
-    # Individual sessions will use get_random_impersonate() for rotation
-    DEFAULT_IMPERSONATE = "chrome120"  # Default fallback (but prefer rotation)
-    # Log that curl_cffi is being used (only log once at module import)
-    logger.info(f"[HOMEHARVEST] curl_cffi enabled with impersonate rotation (default: {DEFAULT_IMPERSONATE})")
-except ImportError as e:
-    import requests
-    from requests.adapters import HTTPAdapter
-    USE_CURL_CFFI = False
-    DEFAULT_IMPERSONATE = None
-    # Log that curl_cffi is not available with error details
-    logger.warning(f"[HOMEHARVEST] curl_cffi not available - using standard requests library. ImportError: {str(e)}")
-except Exception as e:
-    # Catch any other errors during import (e.g., missing system dependencies)
-    import requests
-    from requests.adapters import HTTPAdapter
-    USE_CURL_CFFI = False
-    DEFAULT_IMPERSONATE = None
-    logger.error(f"[HOMEHARVEST] curl_cffi import failed with unexpected error: {type(e).__name__}: {str(e)}. Falling back to standard requests library.")
-
-# Note: requests is already imported above (either curl_cffi.requests or standard requests)
-# Do NOT import requests here as it would overwrite curl_cffi.requests
 import uuid
-from urllib3.util.retry import Retry
 from ...exceptions import AuthenticationError
 from .models import Property, ListingType, SiteName, SearchPropertyType, ReturnType
+from .http import HttpClient
+from .runtime import IN_PYODIDE
+from .curl_transport import CurlTransport, USE_CURL_CFFI, DEFAULT_IMPERSONATE
 import json
 from pydantic import BaseModel
-
-
-def _new_http_session(*, impersonate: str | None = None, timeout: int | float | None = None):
-    """Create curl_cffi or stdlib Session. Pass timeout= when the constructor accepts it."""
-    kwargs = {}
-    if USE_CURL_CFFI and impersonate:
-        kwargs["impersonate"] = impersonate
-    if timeout is not None:
-        kwargs["timeout"] = timeout
-    try:
-        return requests.Session(**kwargs)
-    except TypeError:
-        kwargs.pop("timeout", None)
-        return requests.Session(**kwargs)
 
 
 DEFAULT_HEADERS = {
@@ -110,6 +30,17 @@ DEFAULT_HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36',
     'x-is-bot': 'false',
 }
+
+DEFAULT_REQUEST_TIMEOUT = 30
+
+
+def new_http_client(proxy: str | None = None, timeout: int | float | None = DEFAULT_REQUEST_TIMEOUT) -> HttpClient:
+    """curl_cffi when it is installed, upstream's httpx2 client otherwise."""
+    if USE_CURL_CFFI and not IN_PYODIDE:
+        client = HttpClient(proxy=proxy, timeout=timeout)
+        client.transport = CurlTransport(proxy=client.proxy, timeout=timeout)
+        return client
+    return HttpClient(proxy=proxy, timeout=timeout)
 
 
 class ScraperInput(BaseModel):
@@ -158,16 +89,16 @@ class ScraperInput(BaseModel):
 
     # Pagination control
     parallel: bool = True
-
-    # Per-HTTP-request timeout (seconds). None uses DEFAULT_REQUEST_TIMEOUT.
     request_timeout: int | float | None = DEFAULT_REQUEST_TIMEOUT
+    split_dated_listing_types: bool = True
+
+    # Open house filtering (server-side)
+    open_house: bool | None = None
+    open_house_from: str | None = None
+    open_house_to: str | None = None
 
 
 class Scraper:
-    # Shared HTTP session for non-proxy runs.
-    # Initialized to avoid `AttributeError: type object 'Scraper' has no attribute 'session'`.
-    session = None
-
     def __init__(
         self,
         scraper_input: ScraperInput,
@@ -175,105 +106,11 @@ class Scraper:
         self.location = scraper_input.location
         self.listing_type = scraper_input.listing_type
         self.property_type = scraper_input.property_type
-
         self.proxy = scraper_input.proxy
-        timeout = scraper_input.request_timeout
-        self.request_timeout = DEFAULT_REQUEST_TIMEOUT if timeout is None else timeout
-
-        # Create a fresh session per instance when using proxies (better for curl_cffi TLS fingerprinting)
-        # or use shared session when no proxy is needed
-        if self.proxy:
-            # Create a new session for this instance with proxy
-            if USE_CURL_CFFI:
-                impersonate_profile = get_random_impersonate()
-                self.session = _new_http_session(
-                    impersonate=impersonate_profile, timeout=self.request_timeout
-                )
-                logger.info(f"[HOMEHARVEST] Created new curl_cffi session with impersonate={impersonate_profile} for proxy")
-            else:
-                self.session = _new_http_session(timeout=self.request_timeout)
-                retries = Retry(
-                    total=3, backoff_factor=4, status_forcelist=[429], allowed_methods=frozenset(["GET", "POST"])
-                )
-                adapter = HTTPAdapter(max_retries=retries, pool_connections=10, pool_maxsize=20)
-                self.session.mount("http://", adapter)
-                self.session.mount("https://", adapter)
-            
-            # Set headers
-            self.session.headers.update(
-                {
-                    'Content-Type': 'application/json',
-                    'Accept': '*/*',
-                    'Accept-Language': 'en-US,en;q=0.9',
-                    'Cache-Control': 'no-cache',
-                    'Origin': 'https://www.realtor.com',
-                    'Pragma': 'no-cache',
-                    'Referer': 'https://www.realtor.com/',
-                    'rdc-client-name': 'RDC_WEB_SRP_FS_PAGE',
-                    'rdc-client-version': '3.0.2515',
-                    'sec-ch-ua': '"Google Chrome";v="135", "Not-A.Brand";v="8", "Chromium";v="135"',
-                    'sec-ch-ua-mobile': '?0',
-                    'sec-ch-ua-platform': '"macOS"',
-                    'sec-fetch-dest': 'empty',
-                    'sec-fetch-mode': 'cors',
-                    'sec-fetch-site': 'same-site',
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-                    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
-                    'Accept-Language': 'en-US,en;q=0.9',
-                    'Accept-Encoding': 'gzip, deflate, br',
-                    'Sec-Fetch-Dest': 'document',
-                    'Sec-Fetch-Mode': 'navigate',
-                    'Sec-Fetch-Site': 'none',
-                    'Sec-Fetch-User': '?1',
-                    'Upgrade-Insecure-Requests': '1',
-                    'x-is-bot': 'false',
-                }
-            )
-            
-            # Configure proxy
-            proxies = {"http": self.proxy, "https": self.proxy}
-            self.session.proxies.update(proxies)
-            logger.info(
-                "[HOMEHARVEST] Session proxy configured: proxy_enabled=True proxy_host_port=%s (session type: %s.%s)",
-                sanitize_proxy_for_log(self.proxy),
-                type(self.session).__module__,
-                type(self.session).__name__,
-            )
-        else:
-            # Use shared session when no proxy is needed
-            if not Scraper.session:
-                if USE_CURL_CFFI:
-                    impersonate_profile = get_random_impersonate()
-                    Scraper.session = _new_http_session(
-                        impersonate=impersonate_profile, timeout=self.request_timeout
-                    )
-                    logger.info(f"[HOMEHARVEST] Created shared curl_cffi session with impersonate={impersonate_profile}")
-                else:
-                    Scraper.session = _new_http_session(timeout=self.request_timeout)
-                    retries = Retry(
-                        total=3, backoff_factor=4, status_forcelist=[429], allowed_methods=frozenset(["GET", "POST"])
-                    )
-                    adapter = HTTPAdapter(max_retries=retries, pool_connections=10, pool_maxsize=20)
-                    Scraper.session.mount("http://", adapter)
-                    Scraper.session.mount("https://", adapter)
-                Scraper.session.headers.update(
-                    {
-                        'Content-Type': 'application/json',
-                        'apollographql-client-version': '26.11.1-26.11.1.1106489',
-                        'Accept': '*/*',
-                        'Accept-Language': 'en-US,en;q=0.9',
-                        'rdc-client-version': '26.11.1',
-                        'X-APOLLO-OPERATION-TYPE': 'query',
-                        'X-APOLLO-OPERATION-ID': 'null',
-                        'rdc-client-name': 'RDC_NATIVE_MOBILE-iPhone-com.move.Realtor',
-                        'apollographql-client-name': 'com.move.Realtor-apollo-ios',
-                        'User-Agent': 'Realtor.com/26.11.1.1106489 CFNetwork/3860.200.71 Darwin/25.1.0',
-                    }
-                )
-            self.session = Scraper.session
-            logger.debug(f"[HOMEHARVEST] Using shared session (no proxy, session type: {type(self.session).__module__}.{type(self.session).__name__})")
-        self.proxy = scraper_input.proxy
-        self.proxies = {"http": self.proxy, "https": self.proxy} if self.proxy else None
+        #: one pooled client per search, shared by copies of this scraper and their threads
+        self.request_timeout = scraper_input.request_timeout
+        self.split_dated_listing_types = scraper_input.split_dated_listing_types
+        self.http = new_http_client(proxy=self.proxy, timeout=self.request_timeout)
 
         self.listing_type = scraper_input.listing_type
         self.radius = scraper_input.radius
@@ -284,11 +121,7 @@ class Scraper:
         self.date_from_precision = scraper_input.date_from_precision
         self.date_to_precision = scraper_input.date_to_precision
         self.foreclosure = scraper_input.foreclosure
-        # Must reflect scraper_input: extra fetches populate tax_history, schools, etc.
-        # (Search responses also include property_history, but that is wired in process_property.)
-        self.extra_property_data = (
-            True if scraper_input.extra_property_data is None else bool(scraper_input.extra_property_data)
-        )
+        self.extra_property_data = scraper_input.extra_property_data
         self.exclude_pending = scraper_input.exclude_pending
         self.limit = scraper_input.limit
         self.offset = scraper_input.offset
@@ -319,8 +152,14 @@ class Scraper:
         self.sort_by = scraper_input.sort_by
         self.sort_direction = scraper_input.sort_direction
 
-        # Pagination control
-        self.parallel = scraper_input.parallel
+        # Pagination control. Under Pyodide nothing runs in parallel (no threads), so use the
+        # sequential paths: they stop at the first failed page instead of sending the rest.
+        self.parallel = scraper_input.parallel and not IN_PYODIDE
+
+        # Open house filtering
+        self.open_house = scraper_input.open_house
+        self.open_house_from = scraper_input.open_house_from
+        self.open_house_to = scraper_input.open_house_to
 
     def search(self) -> list[Union[Property | dict]]: ...
 
@@ -332,48 +171,28 @@ class Scraper:
     @staticmethod
     def get_access_token(request_timeout: int | float | None = DEFAULT_REQUEST_TIMEOUT):
         device_id = str(uuid.uuid4()).upper()
-        timeout = DEFAULT_REQUEST_TIMEOUT if request_timeout is None else request_timeout
 
-        token_headers = {
-            "Host": "graph.realtor.com",
-            "Accept": "*/*",
-            "Content-Type": "Application/json",
-            "X-Client-ID": "rdc_mobile_native,iphone",
-            "X-Visitor-ID": device_id,
-            "X-Client-Version": "24.21.23.679885",
-            "Accept-Language": "en-US,en;q=0.9",
-            "User-Agent": "Realtor.com/24.21.23.679885 CFNetwork/1494.0.7 Darwin/23.4.0",
-        }
-        token_body = json.dumps(
-            {
-                "grant_type": "device_mobile",
-                "device_id": device_id,
-                "client_app_id": "rdc_mobile_native,24.21.23.679885,iphone",
-            }
+        client = new_http_client(timeout=request_timeout)
+        response = client.post(
+            "https://graph.realtor.com/auth/token",
+            headers={
+                "Accept": "*/*",
+                "Content-Type": "Application/json",
+                "X-Client-ID": "rdc_mobile_native,iphone",
+                "X-Visitor-ID": device_id,
+                "X-Client-Version": "24.21.23.679885",
+                "Accept-Language": "en-US,en;q=0.9",
+                "User-Agent": "Realtor.com/24.21.23.679885 CFNetwork/1494.0.7 Darwin/23.4.0",
+            },
+            data=json.dumps(
+                {
+                    "grant_type": "device_mobile",
+                    "device_id": device_id,
+                    "client_app_id": "rdc_mobile_native,24.21.23.679885,iphone",
+                }
+            ),
         )
-
-        # Use curl_cffi session for TLS fingerprinting if available
-        if USE_CURL_CFFI:
-            impersonate_profile = get_random_impersonate()
-            session = _new_http_session(impersonate=impersonate_profile, timeout=timeout)
-            try:
-                response = session.post(
-                    "https://graph.realtor.com/auth/token",
-                    headers=token_headers,
-                    data=token_body,
-                    timeout=timeout,
-                )
-            finally:
-                close = getattr(session, "close", None)
-                if callable(close):
-                    close()
-        else:
-            response = requests.post(
-                "https://graph.realtor.com/auth/token",
-                headers=token_headers,
-                data=token_body,
-                timeout=timeout,
-            )
+        client.close()
 
         data = response.json()
 

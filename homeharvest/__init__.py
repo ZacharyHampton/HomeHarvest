@@ -1,17 +1,43 @@
+from __future__ import annotations
+
 import warnings
-import pandas as pd
+from typing import TYPE_CHECKING
 from datetime import datetime, timedelta, date
 from .core.scrapers import ScraperInput
 from .utils import (
-    process_result, ordered_properties, validate_input, validate_dates, validate_limit,
+    process_result, properties_to_dataframe, ordered_properties, validate_input, validate_dates, validate_limit,
     validate_offset, validate_datetime, validate_filters, validate_sort, validate_last_update_filters,
-    convert_to_datetime_string, extract_timedelta_hours, extract_timedelta_days, detect_precision_and_convert
+    convert_to_datetime_string, extract_timedelta_hours, extract_timedelta_days, detect_precision_and_convert,
+    _pandas,
 )
 from .core.scrapers.realtor import RealtorScraper
 from .core.scrapers.models import ListingType, SearchPropertyType, ReturnType, Property
+from .exceptions import (
+    InvalidListingType, InvalidDate, AuthenticationError, RateLimitError, HomeHarvestWarning,
+    NetworkError, HTTPStatusError,
+)
 from typing import Union, Optional, List
 
+if TYPE_CHECKING:
+    import pandas as pd
 
+__version__ = "2.1.0"  #: keep in sync with pyproject.toml
+
+
+def _to_date_string(value, name: str) -> str | None:
+    """Accept date / datetime / 'YYYY-MM-DD' string and return 'YYYY-MM-DD'."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).date().isoformat()
+        except ValueError:
+            pass
+    raise InvalidDate(f"Invalid {name}: {value!r}. Expected a date, datetime, or 'YYYY-MM-DD' string.")
 
 def scrape_property(
     location: str,
@@ -25,7 +51,7 @@ def scrape_property(
     date_from: datetime | date | str = None,
     date_to: datetime | date | str = None,
     foreclosure: bool = None,
-    extra_property_data: bool = True,
+    extra_property_data: bool = False,
     exclude_pending: bool = False,
     limit: int = 10000,
     offset: int = 0,
@@ -55,9 +81,17 @@ def scrape_property(
     # Per-HTTP-request timeout (seconds). Hung connections fail here so the
     # caller thread returns; not a cap on a full paginated search.
     request_timeout: int | float | None = 30,
+    # Several listing types with a date filter: True = one search per type, each filtered on its
+    # own date. False = one combined search without a date filter (active listings of any age).
+    split_dated_listing_types: bool = True,
+    # Open houses
+    open_house: bool = None,
+    open_house_from: datetime | date | str = None,
+    open_house_to: datetime | date | str = None,
 ) -> Union[pd.DataFrame, list[dict], list[Property]]:
     """
-    Scrape properties from Realtor.com based on a given location and listing type.
+    Get US property data (for sale, sold, pending, rentals, open houses, agent contacts)
+    for a location.
 
     :param location: Location to search (e.g. "Dallas, TX", "85281", "2530 Al Lipscomb Way")
     :param listing_type: Listing Type - can be a string, list of strings, or None.
@@ -69,9 +103,12 @@ def scrape_property(
     :param mls_only: If set, fetches only listings with MLS IDs.
     :param proxy: Proxy to use for scraping
     :param past_days: Get properties sold or listed (dependent on your listing_type) in the last _ days.
-        - PENDING: Filters by pending_date. Contingent properties without pending_date are included.
+        - PENDING: Filters by pending_date (contingent listings without one: last_status_change_date), client-side.
         - SOLD: Filters by sold_date (when property was sold)
         - FOR_SALE/FOR_RENT: Filters by list_date (when property was listed)
+        - None or a list: each type is searched with its own date field and the results are merged
+          (deduped on property_id). With listing_type=None this covers for_sale, for_rent, sold and pending
+          (off_market has no date to filter on, so it is left out).
     :param date_from, date_to: Get properties sold or listed (dependent on your listing_type) between these dates.
         Accepts multiple formats for flexible precision:
         - Date strings: "2025-01-20" (day-level precision)
@@ -82,7 +119,9 @@ def scrape_property(
         Timezone handling: Naive datetimes are treated as local time and automatically converted to UTC.
         Timezone-aware datetimes are converted to UTC. For best results, use timezone-aware datetimes.
     :param foreclosure: If set, fetches only foreclosure listings.
-    :param extra_property_data: Increases requests by O(n). If set, this fetches additional property data (e.g. agent, broker, property evaluations etc.)
+    :param extra_property_data: Default False. Set True to add schools, tax history, assessed value,
+        price history, original list price, buyer's agent (sold homes), median rent (neighborhood / zip),
+        and insurance / property tax rates. Costs one extra request per 20 properties (slower).
     :param exclude_pending: If true, this excludes pending or contingent properties from the results, unless listing type is pending.
     :param limit: Limit the number of results returned. Maximum is 10,000.
     :param offset: Starting position for pagination within the 10k limit (offset + limit cannot exceed 10,000). Use with limit to fetch results in chunks (e.g., offset=200, limit=200 fetches results 200-399). Should be a multiple of 200 (page size) for optimal performance. Default is 0. Note: Cannot be used to bypass the 10k API limit - use date ranges (date_from/date_to) to narrow searches and fetch more data.
@@ -103,11 +142,17 @@ def scrape_property(
     :param year_built_min, year_built_max: Filter by year built
     :param sort_by: Sort results by field (list_date, sold_date, list_price, sqft, beds, baths, last_update_date)
     :param sort_direction: Sort direction (asc, desc)
-    :param parallel: Controls pagination strategy. True (default) = fetch all pages in parallel for maximum speed.
+    :param open_house: If True, only return listings with an upcoming open house (from today on).
+    :param open_house_from, open_house_to: Only return listings with an open house in this date window
+        (dates, datetimes, or 'YYYY-MM-DD'). Either one implies open_house=True.
+    :param parallel: Controls pagination strategy. True (default) = fetch pages concurrently (up to 4 at a time).
         False = fetch pages sequentially with early termination checks (useful for rate limiting or narrow time windows).
         Sequential mode will stop paginating as soon as time-based filters indicate no more matches are possible.
-    :param request_timeout: Timeout in seconds for each HTTP request (token fetch, GraphQL post/get).
-        Default 30. A healthy paginated scrape may still take minutes; only stalled connections die here.
+    :param request_timeout: Timeout in seconds for each HTTP request. Default 30. A healthy paginated
+        scrape may still take minutes; only stalled connections die here.
+    :param split_dated_listing_types: With several listing types and a date filter, True (default) searches
+        each type with its own date field. False runs one combined search and ignores the date filter, so
+        homes listed before the window are still returned.
 
     Note: past_days and past_hours also accept timedelta objects for more Pythonic usage.
     """
@@ -119,6 +164,8 @@ def scrape_property(
         price_min, price_max, lot_sqft_min, lot_sqft_max, year_built_min, year_built_max
     )
     validate_sort(sort_by, sort_direction)
+    if return_type.lower() == ReturnType.pandas.value:
+        _pandas()  #: fail before searching if pandas isn't installed (it's optional under Pyodide)
 
     # Validate new last_update_date filtering parameters
     validate_last_update_filters(
@@ -141,6 +188,11 @@ def scrape_property(
     # Validate converted dates
     validate_dates(converted_date_from, converted_date_to)
 
+    converted_open_house_from = _to_date_string(open_house_from, "open_house_from")
+    converted_open_house_to = _to_date_string(open_house_to, "open_house_to")
+    if converted_open_house_from and converted_open_house_to and converted_open_house_to < converted_open_house_from:
+        raise InvalidDate(f"open_house_to ('{open_house_to}') must be after open_house_from ('{open_house_from}').")
+
     # Convert datetime/timedelta objects to appropriate formats
     converted_past_days = extract_timedelta_days(past_days)
     converted_past_hours = extract_timedelta_hours(past_hours)
@@ -153,9 +205,8 @@ def scrape_property(
         if not sort_direction:
             sort_direction = "desc"  # Most recent first
 
-    # Auto-apply optimal sort for PENDING listings with date filters
-    # PENDING API filtering is broken, so we rely on client-side filtering
-    # Sorting by pending_date ensures efficient pagination with early termination
+    # PENDING listings with date filters: the API can't filter or sort on pending_date,
+    # so results are filtered and sorted (most recent first) client-side
     elif (converted_listing_type == ListingType.PENDING and
           (converted_past_days or converted_past_hours or converted_date_from) and
           not sort_by):
@@ -205,6 +256,11 @@ def scrape_property(
         # Pagination control
         parallel=parallel,
         request_timeout=request_timeout,
+        split_dated_listing_types=split_dated_listing_types,
+        # Open houses
+        open_house=open_house,
+        open_house_from=converted_open_house_from,
+        open_house_to=converted_open_house_to,
     )
 
     site = RealtorScraper(scraper_input)
@@ -213,13 +269,13 @@ def scrape_property(
     if scraper_input.return_type != ReturnType.pandas:
         return results
 
-    properties_dfs = [df for result in results if not (df := process_result(result)).empty]
-    if not properties_dfs:
-        return pd.DataFrame()
+    properties_df = properties_to_dataframe(results)
+    if properties_df.empty:
+        return properties_df
+
+    import pandas as pd  #: already imported by properties_to_dataframe
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", category=FutureWarning)
 
-        return pd.concat(properties_dfs, ignore_index=True, axis=0)[ordered_properties].replace(
-            {"None": pd.NA, None: pd.NA, "": pd.NA}
-        )
+        return properties_df.replace({"None": pd.NA, None: pd.NA, "": pd.NA})

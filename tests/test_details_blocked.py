@@ -7,9 +7,11 @@ import pytest
 from homeharvest.core.scrapers import ScraperInput
 from homeharvest.core.scrapers.models import ListingType, ReturnType
 from homeharvest.core.scrapers.realtor import RealtorScraper
-from homeharvest.exceptions import AuthenticationError, PropertyLookupError
+from homeharvest.exceptions import AuthenticationError, HomeHarvestWarning, NetworkError, PropertyLookupError
 
 PAGE = 200
+
+pytestmark = pytest.mark.filterwarnings("ignore::homeharvest.exceptions.HomeHarvestWarning")
 
 
 def _scraper(**overrides) -> RealtorScraper:
@@ -49,8 +51,7 @@ def _search(scraper, post):
     area = {"area_type": "postal_code", "text": "44131"}
     with patch.object(scraper, "_graphql_post", side_effect=post):
         with patch.object(scraper, "handle_location", return_value=area):
-            with patch("tenacity.nap.time.sleep", return_value=None):
-                return scraper.search()
+            return scraper.search()
 
 
 def _raise(exc):
@@ -65,10 +66,14 @@ def test_search_results_survive_blocked_details():
     assert [h["property_id"] for h in homes] == ["0"]
 
 
-def test_search_results_survive_blocked_details_through_proxy():
-    """With a proxy the 403 is a plain Exception that tenacity wraps in RetryError."""
-    homes = _search(_scraper(), _fake_post([], _raise(Exception("Received 403 Forbidden, retrying..."))))
+def test_search_results_survive_a_details_network_error():
+    homes = _search(_scraper(), _fake_post([], _raise(NetworkError("connection reset"))))
     assert len(homes) == 1
+
+
+def test_missing_details_are_reported():
+    with pytest.warns(HomeHarvestWarning, match="403"):
+        _search(_scraper(), _fake_post([], _raise(_blocked())))
 
 
 def test_details_are_not_requested_again_after_a_block():
@@ -76,7 +81,7 @@ def test_details_are_not_requested_again_after_a_block():
     homes = _search(_scraper(), _fake_post(calls, _raise(_blocked()), total=450))
     assert len(homes) == 450
     assert calls.count("GetHomeSearch") == 3
-    assert calls.count("GetHome") == 1
+    assert calls.count("GetHomeDetails") == 1
 
 
 def test_details_are_merged_when_available():
@@ -112,3 +117,22 @@ def test_address_lookup_returns_empty_when_home_does_not_exist():
     scraper = _scraper()
     with patch.object(scraper, "_graphql_post", return_value={"data": {"home": None}}):
         assert scraper.handle_home("123") == []
+
+
+@pytest.mark.parametrize("split, searches", [(True, 2), (False, 1)])
+def test_date_filter_over_several_listing_types(split, searches):
+    """split_dated_listing_types=False keeps homes listed before the window."""
+    queries = []
+
+    def post(query, variables, operation_name):
+        queries.append(query)
+        return {"data": {"homeSearch": {"count": 0, "total": 0, "results": []}}}
+
+    _search(
+        _scraper(
+            listing_type=[ListingType.FOR_SALE, ListingType.SOLD], last_x_days=180, split_dated_listing_types=split
+        ),
+        post,
+    )
+    assert len(queries) == searches
+    assert any("$today-180D" in q for q in queries) is split
