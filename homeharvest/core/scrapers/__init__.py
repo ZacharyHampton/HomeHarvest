@@ -6,6 +6,7 @@ from ...exceptions import AuthenticationError
 from .models import Property, ListingType, SiteName, SearchPropertyType, ReturnType
 from .http import HttpClient
 from .runtime import IN_PYODIDE
+from .curl_transport import CurlTransport, USE_CURL_CFFI, DEFAULT_IMPERSONATE
 import json
 from pydantic import BaseModel
 
@@ -29,6 +30,17 @@ DEFAULT_HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36',
     'x-is-bot': 'false',
 }
+
+DEFAULT_REQUEST_TIMEOUT = 30
+
+
+def new_http_client(proxy: str | None = None, timeout: int | float | None = DEFAULT_REQUEST_TIMEOUT) -> HttpClient:
+    """curl_cffi when it is installed, upstream's httpx2 client otherwise."""
+    if USE_CURL_CFFI and not IN_PYODIDE:
+        client = HttpClient(proxy=proxy, timeout=timeout)
+        client.transport = CurlTransport(proxy=client.proxy, timeout=timeout)
+        return client
+    return HttpClient(proxy=proxy, timeout=timeout)
 
 
 class ScraperInput(BaseModel):
@@ -77,6 +89,8 @@ class ScraperInput(BaseModel):
 
     # Pagination control
     parallel: bool = True
+    request_timeout: int | float | None = DEFAULT_REQUEST_TIMEOUT
+    split_dated_listing_types: bool = True
 
     # Open house filtering (server-side)
     open_house: bool | None = None
@@ -94,7 +108,9 @@ class Scraper:
         self.property_type = scraper_input.property_type
         self.proxy = scraper_input.proxy
         #: one pooled client per search, shared by copies of this scraper and their threads
-        self.http = HttpClient(proxy=self.proxy)
+        self.request_timeout = scraper_input.request_timeout
+        self.split_dated_listing_types = scraper_input.split_dated_listing_types
+        self.http = new_http_client(proxy=self.proxy, timeout=self.request_timeout)
 
         self.listing_type = scraper_input.listing_type
         self.radius = scraper_input.radius
@@ -153,10 +169,10 @@ class Scraper:
     def handle_location(self): ...
 
     @staticmethod
-    def get_access_token():
+    def get_access_token(request_timeout: int | float | None = DEFAULT_REQUEST_TIMEOUT):
         device_id = str(uuid.uuid4()).upper()
 
-        client = HttpClient()
+        client = new_http_client(timeout=request_timeout)
         response = client.post(
             "https://graph.realtor.com/auth/token",
             headers={

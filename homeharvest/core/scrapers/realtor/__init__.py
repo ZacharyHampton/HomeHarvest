@@ -28,7 +28,7 @@ from tenacity import (
 from .. import Scraper, DEFAULT_HEADERS
 from ..http import HttpResponse
 from .. import runtime
-from ....exceptions import AuthenticationError, RateLimitError, HomeHarvestWarning, NetworkError
+from ....exceptions import AuthenticationError, RateLimitError, HomeHarvestWarning, NetworkError, PropertyLookupError
 from ..models import (
     Property,
     ListingType,
@@ -69,6 +69,8 @@ class RealtorScraper(Scraper):
     NETWORK_RETRIES = 2  #: retries for connection / timeout / protocol errors
     BACKOFF_BASE = 1.0  #: seconds; doubles every retry
     BACKOFF_CAP = 30.0  #: max seconds to wait between retries
+    REQUEST_DELAY = (3.0, 8.0)  #: random pause before each request, to stay under rate limits
+    DETAIL_REQUEST_DELAY = (1.0, 2.0)  #: shorter for details: one page of 200 homes needs 10 requests
     RETRY_STATUS_CODES = {429, 500, 502, 503, 504}
 
     #: sort fields the search API accepts (pending_date is sorted client-side only)
@@ -76,6 +78,8 @@ class RealtorScraper(Scraper):
 
     def __init__(self, scraper_input):
         super().__init__(scraper_input)
+        #: set once details are refused; shared by copies of this scraper, so one search asks only once
+        self._details_blocked = threading.Event()
 
     @staticmethod
     def _minify_query(query: str) -> str:
@@ -86,6 +90,10 @@ class RealtorScraper(Scraper):
     @staticmethod
     def _sleep(seconds: float) -> None:
         runtime.sleep(seconds)  #: time.sleep, or a JS timer under Pyodide
+
+    def _pace(self, operation_name: str) -> None:
+        delay = self.DETAIL_REQUEST_DELAY if operation_name == "GetHomeDetails" else self.REQUEST_DELAY
+        runtime.sleep(random.uniform(*delay))
 
     def _backoff_seconds(self, attempt: int, response: HttpResponse | None = None) -> float:
         """Exponential backoff with full jitter, honoring Retry-After when the server sends it."""
@@ -133,6 +141,8 @@ class RealtorScraper(Scraper):
         wait = self.http.pause_remaining()
         if wait > 0:
             self._sleep(wait)
+
+        self._pace(operation_name)
 
         while True:
             try:
@@ -299,8 +309,10 @@ class RealtorScraper(Scraper):
             else:
                 return [property_info]
 
-        except Exception:
-            return []
+        except Exception as e:
+            # A refused or failed request does not mean the home is gone. Returning []
+            # here made callers treat live listings as removed.
+            raise PropertyLookupError(f"Lookup failed for property {property_id}: {e}") from e
 
     def general_search(
         self, variables: dict, search_type: str, finish: bool = True
@@ -698,7 +710,7 @@ class RealtorScraper(Scraper):
         for_sale / for_rent, pending_date client-side for pending), so a date filter with
         several listing types needs one search per type (issue #143).
         """
-        if not self._has_date_filter():
+        if not self._has_date_filter() or not self.split_dated_listing_types:
             return None
         if self.listing_type is None:
             return list(DATED_LISTING_TYPES)
@@ -1409,7 +1421,9 @@ class RealtorScraper(Scraper):
             property_ids[start:start + self.DETAIL_BATCH_SIZE]
             for start in range(0, len(property_ids), self.DETAIL_BATCH_SIZE)
         ]
-        blocked = threading.Event()
+        blocked = self._details_blocked
+        if blocked.is_set():
+            return {}
 
         def fetch(batch: list[str]):
             if blocked.is_set():

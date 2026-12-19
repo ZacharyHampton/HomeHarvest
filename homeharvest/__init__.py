@@ -78,6 +78,12 @@ def scrape_property(
     sort_direction: str = "desc",
     # Pagination control
     parallel: bool = True,
+    # Per-HTTP-request timeout (seconds). Hung connections fail here so the
+    # caller thread returns; not a cap on a full paginated search.
+    request_timeout: int | float | None = 30,
+    # Several listing types with a date filter: True = one search per type, each filtered on its
+    # own date. False = one combined search without a date filter (active listings of any age).
+    split_dated_listing_types: bool = True,
     # Open houses
     open_house: bool = None,
     open_house_from: datetime | date | str = None,
@@ -142,6 +148,11 @@ def scrape_property(
     :param parallel: Controls pagination strategy. True (default) = fetch pages concurrently (up to 4 at a time).
         False = fetch pages sequentially with early termination checks (useful for rate limiting or narrow time windows).
         Sequential mode will stop paginating as soon as time-based filters indicate no more matches are possible.
+    :param request_timeout: Timeout in seconds for each HTTP request. Default 30. A healthy paginated
+        scrape may still take minutes; only stalled connections die here.
+    :param split_dated_listing_types: With several listing types and a date filter, True (default) searches
+        each type with its own date field. False runs one combined search and ignores the date filter, so
+        homes listed before the window are still returned.
 
     Note: past_days and past_hours also accept timedelta objects for more Pythonic usage.
     """
@@ -244,6 +255,8 @@ def scrape_property(
         sort_direction=sort_direction,
         # Pagination control
         parallel=parallel,
+        request_timeout=request_timeout,
+        split_dated_listing_types=split_dated_listing_types,
         # Open houses
         open_house=open_house,
         open_house_from=converted_open_house_from,

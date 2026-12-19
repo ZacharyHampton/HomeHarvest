@@ -38,7 +38,7 @@ jobs:
       - name: Import check
         run: python -c "import homeharvest; print(homeharvest.__version__)"
       - name: Offline tests
-        run: python -m pytest tests/test_unit.py -q
+        run: python -m pytest tests/test_unit.py tests/test_request_timeout.py tests/test_details_blocked.py -q
 
   build:
     name: Build package

@@ -14,6 +14,10 @@ class AuthenticationError(Exception):
         self.response = response
 
 
+class PropertyLookupError(Exception):
+    """Raised when a single-property lookup fails, as opposed to the property not existing."""
+
+
 class RateLimitError(Exception):
     """Raised when the data source keeps answering 429 Too Many Requests after all retries."""
     def __init__(self, *args, response=None):
