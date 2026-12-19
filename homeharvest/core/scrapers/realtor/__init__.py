@@ -8,6 +8,7 @@ This module implements the scraper for realtor.com
 from __future__ import annotations
 
 import json
+import logging
 import random
 import re
 import time
@@ -17,6 +18,7 @@ from json import JSONDecodeError
 from typing import Dict, Union
 
 from tenacity import (
+    RetryError,
     retry,
     retry_if_exception_type,
     retry_if_not_exception_type,
@@ -25,7 +27,7 @@ from tenacity import (
 )
 
 from .. import Scraper
-from ....exceptions import AuthenticationError
+from ....exceptions import AuthenticationError, PropertyLookupError
 from ..models import (
     Property,
     ListingType,
@@ -39,6 +41,22 @@ from .processors import (
 )
 
 
+logger = logging.getLogger("homeharvest.core.scrapers")
+
+
+def _root_error(exc: BaseException) -> BaseException:
+    """Return the error behind a tenacity RetryError, or the error itself."""
+    if isinstance(exc, RetryError):
+        return exc.last_attempt.exception() or exc
+    return exc
+
+
+def _is_resource_exhaustion(exc: BaseException) -> bool:
+    """Out of threads/processes. Callers restart the worker on this, so it must never be swallowed."""
+    text = str(exc).lower()
+    return "can't start new thread" in text or "resource temporarily unavailable" in text
+
+
 class RealtorScraper(Scraper):
     SEARCH_GQL_URL = "https://www.realtor.com/frontdoor/graphql"
     NUM_PROPERTY_WORKERS = 20
@@ -46,6 +64,7 @@ class RealtorScraper(Scraper):
 
     def __init__(self, scraper_input):
         super().__init__(scraper_input)
+        self._details_unavailable = False
 
     @staticmethod
     def _minify_query(query: str) -> str:
@@ -217,8 +236,10 @@ class RealtorScraper(Scraper):
             else:
                 return [property_info]
 
-        except Exception:
-            return []
+        except Exception as e:
+            # A refused or failed request does not mean the home is gone. Returning []
+            # here made callers treat live listings as removed.
+            raise PropertyLookupError(f"Lookup failed for property {property_id}: {e}") from e
 
     def general_search(self, variables: dict, search_type: str) -> Dict[str, Union[int, Union[list[Property], list[dict]]]]:
         """
@@ -520,7 +541,7 @@ class RealtorScraper(Scraper):
 
         if self.extra_property_data:
             property_ids = [data["property_id"] for data in properties_list]
-            extra_property_details = self.get_bulk_prop_details(property_ids) or {}
+            extra_property_details = self._get_optional_prop_details(property_ids)
 
             for result in properties_list:
                 specific_details_for_property = extra_property_details.get(result["property_id"], {})
@@ -1114,6 +1135,30 @@ class RealtorScraper(Scraper):
 
         return filtered_homes
 
+
+    def _get_optional_prop_details(self, property_ids: list[str]) -> dict:
+        """
+        Fetch extra details without letting a failure discard the search results.
+
+        After the first failure, details are skipped for the rest of this scrape so a
+        block is not hit again on every page.
+        """
+        if self._details_unavailable:
+            return {}
+
+        try:
+            return self.get_bulk_prop_details(property_ids) or {}
+        except Exception as e:
+            error = _root_error(e)
+            if _is_resource_exhaustion(error):
+                raise error
+            self._details_unavailable = True
+            logger.warning(
+                "[HOMEHARVEST] Extra property details unavailable, keeping search results without them: %s: %s",
+                type(error).__name__,
+                error,
+            )
+            return {}
 
     @retry(
         retry=retry_if_exception_type((JSONDecodeError, Exception)) & retry_if_not_exception_type(AuthenticationError),
